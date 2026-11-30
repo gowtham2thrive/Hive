@@ -153,13 +153,19 @@ class TestRouteParity(unittest.TestCase):
         missing = expected - paths
         self.assertFalse(missing, f"Missing expected routes: {missing}")
 
-        with TestClient(app) as client:
-            resp = client.get("/api/config")
-            self.assertEqual(resp.status_code, 200)
-            self.assertIn("models_dir", resp.json())
-            resp_status = client.get("/api/chat/model/status")
-            self.assertEqual(resp_status.status_code, 200)
-            self.assertFalse(resp_status.json()["loaded"])
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_db = db_mod.DB_PATH
+            db_mod.DB_PATH = os.path.join(tmp, "route_parity.db")
+            try:
+                with TestClient(app) as client:
+                    resp = client.get("/api/config")
+                    self.assertEqual(resp.status_code, 200)
+                    self.assertIn("models_dir", resp.json())
+                    resp_status = client.get("/api/chat/model/status")
+                    self.assertEqual(resp_status.status_code, 200)
+                    self.assertFalse(resp_status.json()["loaded"])
+            finally:
+                db_mod.DB_PATH = orig_db
 
 
 if __name__ == "__main__":

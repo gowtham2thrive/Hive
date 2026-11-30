@@ -1,17 +1,27 @@
 import json
+import os
 import subprocess
-import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+import backend.chat_database as db_mod
 from backend.gpu_detect import check_installed_gpu_support
 from backend.main import app
 from backend.routes import gpu_setup
 
 
 class TestPhase5GpuSetup(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._orig_db = db_mod.DB_PATH
+        db_mod.DB_PATH = os.path.join(self._tmpdir.name, "phase5_test.db")
+
+    def tearDown(self):
+        db_mod.DB_PATH = self._orig_db
+        self._tmpdir.cleanup()
     def test_longpaths_env_applied(self):
         env = gpu_setup._apply_longpaths_env({})
         self.assertEqual(env["GIT_CONFIG_COUNT"], "1")

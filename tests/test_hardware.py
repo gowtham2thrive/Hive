@@ -1,6 +1,4 @@
-import tempfile
 import unittest
-from unittest.mock import patch
 
 from backend.benchmark import GPUBenchmarkResult, decide_gpu_allocation
 from backend.hardware import GPUDevice, detect_hardware, reconcile_ggml_devices
