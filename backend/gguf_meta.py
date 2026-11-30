@@ -236,28 +236,6 @@ def get_model_architecture(filepath: str) -> dict:
     }
 
 
-def estimate_kv_cache_per_token(arch_info: dict, kv_dtype: str = "f16") -> float:
-    """
-    Estimate average KV cache bytes per token for uniform (non-SWA-capped) contexts.
-    Uses actual key_length / value_length and excludes shared_kv_layers.
-    """
-    n_layers = arch_info.get("block_count", 0)
-    shared = arch_info.get("shared_kv_layers", 0)
-    kv_layers = max(1, n_layers - shared) if n_layers > 0 else 0
-    n_kv_heads = arch_info.get("head_count_kv", 0)
-    k_len = arch_info.get("key_length", 0)
-    v_len = arch_info.get("value_length", 0)
-
-    if not all([kv_layers, n_kv_heads, k_len]):
-        return 0.0
-
-    if not v_len:
-        v_len = k_len
-
-    bpe = _KV_DTYPE_BYTES.get(kv_dtype, 2.0)
-    return float(kv_layers * n_kv_heads * (k_len + v_len) * bpe)
-
-
 def estimate_kv_cache_mb(
     arch_info: dict,
     n_ctx: int,
@@ -299,3 +277,43 @@ def estimate_kv_cache_mb(
 
     total_bytes = kv_layers * n_kv_heads * (k_len + v_len) * bpe * n_ctx
     return total_bytes / (1024 * 1024)
+
+
+def estimate_fit_layers(
+    file_size_mb: float,
+    vram_free_mb: int,
+    arch_info: dict,
+    n_ctx: int,
+    kv_dtype: str = "f16",
+    compute_mb: int = 350,
+    min_layers: int = 0,
+) -> int:
+    """Estimate how many model layers (-1 for all, 0 for CPU) fit inside free VRAM."""
+    if vram_free_mb == 0:
+        return -1
+
+    block_count = arch_info.get("block_count", 0)
+    if block_count == 0:
+        needed = file_size_mb * 1.2 + compute_mb
+        if vram_free_mb >= needed:
+            return -1
+        return max(1, int(32 * (vram_free_mb / needed))) if needed > 0 else -1
+
+    per_layer_mb = file_size_mb / (block_count + 2) if file_size_mb > 0 else 0.0
+    if per_layer_mb <= 0:
+        return -1
+
+    kv_mb = estimate_kv_cache_mb(arch_info, n_ctx=n_ctx, kv_dtype=kv_dtype, swa_full=False)
+    available_for_weights = vram_free_mb - kv_mb - compute_mb
+    if available_for_weights <= per_layer_mb:
+        return min_layers
+
+    layers_that_fit = int(available_for_weights / per_layer_mb)
+    if layers_that_fit >= block_count:
+        return -1
+
+    if min_layers > 0:
+        return max(min_layers, layers_that_fit)
+
+    min_useful = max(1, block_count // 20)
+    return 0 if layers_that_fit < min_useful else layers_that_fit

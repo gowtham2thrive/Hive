@@ -10,11 +10,11 @@ import time
 from dataclasses import asdict, dataclass
 
 from backend.config import BACKEND_DIR, logger
-from backend.gguf_meta import estimate_kv_cache_per_token, get_model_architecture
+from backend.gguf_meta import estimate_fit_layers, get_model_architecture
 from backend.hardware import GPUDevice
 
 CACHE_FILE = os.path.join(BACKEND_DIR, ".gpu_benchmarks.json")
-BENCHMARK_VERSION = 3
+BENCHMARK_VERSION = 4
 
 BENCHMARK_PROMPT = [
     {"role": "system", "content": "You are a helpful assistant."},
@@ -29,7 +29,6 @@ class GPUBenchmarkResult:
     gpu_name: str
     llama_index: int
     backend: str
-    prompt_eval_tps: float
     generation_tps: float
     load_time_sec: float
     success: bool = True
@@ -67,31 +66,27 @@ def save_cache(cache: dict) -> None:
 
 
 def _estimate_benchmark_layers(model_path: str, gpu_vram_mb: int) -> int:
-    """Estimate safe layer count for benchmarking using real GGUF block_count."""
+    """Estimate safe layer count for benchmarking using shared GGUF VRAM math."""
     if gpu_vram_mb <= 0:
         return -1
-
     try:
         file_size_mb = os.path.getsize(model_path) / (1024 * 1024)
     except OSError:
         return 8
-
     arch = get_model_architecture(model_path)
-    block_count = arch.get("block_count", 0) or 32
-    kv_per_tok = estimate_kv_cache_per_token(arch, kv_dtype="f16")
-    kv_mb = (kv_per_tok * 512) / (1024 * 1024) if kv_per_tok > 0 else 64
-    compute_margin_mb = 350
-
-    budget_mb = gpu_vram_mb - kv_mb - compute_margin_mb
-    if budget_mb <= 0:
-        return 2
-    if budget_mb >= file_size_mb * 1.05:
+    layers = estimate_fit_layers(
+        file_size_mb=file_size_mb,
+        vram_free_mb=gpu_vram_mb,
+        arch_info=arch,
+        n_ctx=512,
+        kv_dtype="f16",
+        compute_mb=350,
+        min_layers=2,
+    )
+    if layers == -1:
         return -1
-
-    per_layer_mb = file_size_mb / (block_count + 2)
-    if per_layer_mb <= 0:
-        return 8
-    return max(2, min(block_count, int(budget_mb / per_layer_mb)))
+    block_count = arch.get("block_count", 0) or 32
+    return min(block_count, layers)
 
 
 def benchmark_single_gpu(
@@ -107,7 +102,6 @@ def benchmark_single_gpu(
         gpu_name=gpu.name,
         llama_index=llama_idx,
         backend=gpu.backend,
-        prompt_eval_tps=0.0,
         generation_tps=0.0,
         load_time_sec=0.0,
     )
@@ -176,7 +170,6 @@ def benchmark_all_gpus(
         if key in cache and isinstance(cache[key], dict):
             try:
                 cached = GPUBenchmarkResult(**cache[key])
-                gpu.benchmark_cached = True
                 gpu.benchmark_tps = cached.generation_tps
                 results.append(cached)
                 continue

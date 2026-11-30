@@ -223,29 +223,3 @@ def detect_all_intel_gpus() -> list[dict]:
         gpu["has_oneapi"] = has_oneapi
         gpu["backend"] = "sycl" if has_oneapi else "intel_no_oneapi"
     return wmi_gpus
-
-
-def detect_intel_gpu() -> dict:
-    """Backward-compatible single-GPU summary returning the primary Intel GPU."""
-    gpus = detect_all_intel_gpus()
-    if not gpus:
-        has_oneapi = (
-            find_oneapi_binary("sycl-ls") is not None
-            or find_oneapi_binary("icx") is not None
-        )
-        return {
-            "name": "",
-            "vram_mb": 0,
-            "has_oneapi": has_oneapi,
-            "backend": "",
-            "detected": False,
-        }
-
-    best = gpus[0]
-    return {
-        "name": best["name"],
-        "vram_mb": best["vram_mb"],
-        "has_oneapi": best["has_oneapi"],
-        "backend": best["backend"],
-        "detected": True,
-    }

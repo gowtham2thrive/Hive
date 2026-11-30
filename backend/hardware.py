@@ -38,7 +38,6 @@ class GPUDevice:
     usable_for_llama: bool = True
     exclusion_reason: str = ""
     benchmark_tps: float = 0.0
-    benchmark_cached: bool = False
 
 
 @dataclass
@@ -56,7 +55,6 @@ class HardwareProfile:
     recommended_threads: int = 1
     recommended_threads_batch: int = 1
     recommended_batch: int = 512
-    recommended_gpu_layers: int = 0
     flash_attn_supported: bool = False
 
     # Multi-GPU and verification fields
@@ -64,24 +62,15 @@ class HardwareProfile:
     multi_gpu: bool = False
     all_gpus: list = field(default_factory=list)
     cuda_driver_version: str = ""
-    installed_backend: str = "unknown"
     gpu_offload_supported: bool = False
     backend_mismatch: bool = False
     backend_mismatch_msg: str = ""
 
-    # Intel legacy fields
-    intel_gpu_raw_name: str = ""
-    oneapi_available: bool = False
-
     # Multi-GPU inventory
-    all_detected_gpus: list = field(default_factory=list)
     usable_gpus: list = field(default_factory=list)
     tensor_split: list = field(default_factory=list)
     multi_gpu_mode: str = "none"  # none | single | native | vulkan_unified
-    total_vram_mb: int = 0
     total_vram_free_mb: int = 0
-    cross_vendor_vulkan_ready: bool = False
-    cross_vendor_message: str = ""
 
 
 # ── Vendor Detectors (stdlib-only, shared with gpu_detect.py) ───────
@@ -322,15 +311,52 @@ def detect_vulkan_gpus(already_found: list[GPUDevice]) -> list[GPUDevice]:
 
 _PROBE_SCRIPT = r"""
 import ctypes, json, os, sys
+
+out = {
+    "installed": False,
+    "gpu_offload_supported": False,
+    "method": "none",
+    "error": None,
+    "ggml_devices": [],
+}
+
 try:
     import llama_cpp
-except Exception:
-    print("[]")
+    out["installed"] = True
+except ImportError:
+    out["error"] = "llama_cpp not installed"
+    print(json.dumps(out))
+    sys.exit(0)
+except Exception as exc:
+    out["error"] = str(exc)
+    print(json.dumps(out))
     sys.exit(0)
 
+if hasattr(llama_cpp, "llama_supports_gpu_offload"):
+    out["gpu_offload_supported"] = bool(llama_cpp.llama_supports_gpu_offload())
+    out["method"] = "direct_api"
+else:
+    try:
+        from llama_cpp.llama_cpp import _load_shared_library
+        lib = _load_shared_library("llama")
+        if hasattr(lib, "llama_supports_gpu_offload"):
+            out["gpu_offload_supported"] = bool(lib.llama_supports_gpu_offload())
+            out["method"] = "shared_library"
+    except Exception:
+        pass
+
 pkg = os.path.dirname(llama_cpp.__file__)
-lib_dir = os.path.join(pkg, "lib")
-search_dirs = [lib_dir, pkg]
+if out["method"] == "none":
+    gpu_indicators = ("cublas", "cuda", "metal", "vulkan", "sycl", "opencl", "hipblas")
+    for _root, _dirs, files in os.walk(pkg):
+        if any(any(ind in f.lower() for ind in gpu_indicators) for f in files):
+            out["gpu_offload_supported"] = True
+            out["method"] = "dll_scan"
+            break
+    if out["method"] == "none":
+        out["method"] = "exhausted"
+
+search_dirs = [os.path.join(pkg, "lib"), pkg]
 
 def find_lib(names):
     for d in search_dirs:
@@ -343,72 +369,80 @@ def find_lib(names):
 
 ggml_p = find_lib({"ggml.dll", "libggml.so", "libggml.dylib"})
 base_p = find_lib({"ggml-base.dll", "libggml-base.so", "libggml-base.dylib"}) or ggml_p
-if not ggml_p or not base_p:
-    print("[]")
-    sys.exit(0)
+if ggml_p and base_p:
+    try:
+        ggml = ctypes.CDLL(ggml_p)
+        base = ctypes.CDLL(base_p) if base_p != ggml_p else ggml
+        if hasattr(ggml, "ggml_backend_load_all"):
+            ggml.ggml_backend_load_all()
+        if hasattr(ggml, "ggml_backend_dev_count") and hasattr(ggml, "ggml_backend_dev_get"):
+            ggml.ggml_backend_dev_get.restype = ctypes.c_void_p
+            base.ggml_backend_dev_name.argtypes = [ctypes.c_void_p]
+            base.ggml_backend_dev_name.restype = ctypes.c_char_p
+            base.ggml_backend_dev_description.argtypes = [ctypes.c_void_p]
+            base.ggml_backend_dev_description.restype = ctypes.c_char_p
+            base.ggml_backend_dev_type.argtypes = [ctypes.c_void_p]
+            base.ggml_backend_dev_type.restype = ctypes.c_int
+            base.ggml_backend_dev_memory.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+            ]
+            devs = []
+            for i in range(ggml.ggml_backend_dev_count()):
+                d = ggml.ggml_backend_dev_get(i)
+                dev_type = int(base.ggml_backend_dev_type(d))
+                if dev_type == 0:
+                    continue
+                name = (base.ggml_backend_dev_name(d) or b"").decode("utf-8", errors="replace")
+                desc = (base.ggml_backend_dev_description(d) or b"").decode("utf-8", errors="replace")
+                fm, tm = ctypes.c_size_t(), ctypes.c_size_t()
+                base.ggml_backend_dev_memory(d, ctypes.byref(fm), ctypes.byref(tm))
+                devs.append({
+                    "ggml_index": len(devs),
+                    "backend_name": name,
+                    "description": desc,
+                    "dev_type": dev_type,
+                    "free_mb": int(fm.value // (1024 * 1024)),
+                    "total_mb": int(tm.value // (1024 * 1024)),
+                })
+            out["ggml_devices"] = devs
+    except Exception:
+        pass
 
-ggml = ctypes.CDLL(ggml_p)
-base = ctypes.CDLL(base_p) if base_p != ggml_p else ggml
-if hasattr(ggml, "ggml_backend_load_all"):
-    ggml.ggml_backend_load_all()
-if not (hasattr(ggml, "ggml_backend_dev_count") and hasattr(ggml, "ggml_backend_dev_get")):
-    print("[]")
-    sys.exit(0)
-
-ggml.ggml_backend_dev_get.restype = ctypes.c_void_p
-base.ggml_backend_dev_name.argtypes = [ctypes.c_void_p]
-base.ggml_backend_dev_name.restype = ctypes.c_char_p
-base.ggml_backend_dev_description.argtypes = [ctypes.c_void_p]
-base.ggml_backend_dev_description.restype = ctypes.c_char_p
-base.ggml_backend_dev_type.argtypes = [ctypes.c_void_p]
-base.ggml_backend_dev_type.restype = ctypes.c_int
-base.ggml_backend_dev_memory.argtypes = [
-    ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
-]
-
-out = []
-cnt = ggml.ggml_backend_dev_count()
-for i in range(cnt):
-    d = ggml.ggml_backend_dev_get(i)
-    dev_type = int(base.ggml_backend_dev_type(d))
-    if dev_type == 0:  # CPU device
-        continue
-    name = (base.ggml_backend_dev_name(d) or b"").decode("utf-8", errors="replace")
-    desc = (base.ggml_backend_dev_description(d) or b"").decode("utf-8", errors="replace")
-    fm, tm = ctypes.c_size_t(), ctypes.c_size_t()
-    base.ggml_backend_dev_memory(d, ctypes.byref(fm), ctypes.byref(tm))
-    out.append({
-        "ggml_index": len(out),
-        "backend_name": name,
-        "description": desc,
-        "dev_type": dev_type,  # 1 = discrete GPU, 2 = integrated UMA GPU
-        "free_mb": int(fm.value // (1024 * 1024)),
-        "total_mb": int(tm.value // (1024 * 1024)),
-    })
 print(json.dumps(out))
 """
 
 
-def probe_ggml_devices() -> list[dict]:
-    """Probe actual ggml backend devices in an isolated subprocess."""
+def probe_llama_support() -> dict:
+    """Probe llama_cpp GPU offload capability and ggml backend devices in one child process."""
+    default = {
+        "installed": False,
+        "gpu_offload_supported": False,
+        "method": "none",
+        "error": None,
+        "ggml_devices": [],
+    }
     try:
         proc = subprocess.run(
             [sys.executable, "-c", _PROBE_SCRIPT],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=15,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            # Take last JSON line (ggml_vulkan may print diagnostics before JSON)
             for line in reversed(proc.stdout.strip().splitlines()):
                 line_s = line.strip()
-                if line_s.startswith("[") and line_s.endswith("]"):
+                if line_s.startswith("{") and line_s.endswith("}"):
                     data = json.loads(line_s)
-                    if isinstance(data, list):
+                    if isinstance(data, dict):
                         return data
-    except Exception:
-        pass
-    return []
+    except Exception as exc:
+        default["error"] = str(exc)
+    return default
+
+
+def probe_ggml_devices() -> list[dict]:
+    """Probe actual ggml backend devices in an isolated subprocess."""
+    return probe_llama_support().get("ggml_devices", [])
 
 
 def _norm_gpu_name(name: str) -> str:
@@ -526,14 +560,47 @@ def reconcile_ggml_devices(
     return devices
 
 
-# ── Verification Wrapper ───────────────────────────────────────────
+# ── Verification & Install Recommendation ──────────────────────────
+
+CUDA_WHEEL_MAP = {
+    "12.1": "cu121",
+    "12.2": "cu122",
+    "12.3": "cu123",
+    "12.4": "cu124",
+    "12.5": "cu124",
+    "12.6": "cu124",
+    "12.7": "cu124",
+    "12.8": "cu124",
+}
+
+
+def cuda_wheel_slug(driver_version: str) -> str:
+    """Map a CUDA driver version string like '12.6' to a prebuilt wheel slug."""
+    if not driver_version:
+        return ""
+    if driver_version in CUDA_WHEEL_MAP:
+        return CUDA_WHEEL_MAP[driver_version]
+    major = driver_version.split(".")[0]
+    return "cu124" if major == "12" else ""
 
 
 def verify_gpu_support() -> dict:
-    """Delegate GPU binary verification to gpu_detect.check_installed_gpu_support."""
-    from backend.gpu_detect import check_installed_gpu_support
+    """Verify installed llama-cpp-python GPU offload support in an isolated child process."""
+    info = probe_llama_support()
+    return {
+        "installed": bool(info.get("installed", False)),
+        "gpu_offload_supported": bool(info.get("gpu_offload_supported", False)),
+        "method": info.get("method", "none"),
+        "error": info.get("error"),
+    }
 
-    return check_installed_gpu_support(fresh_subprocess=True)
+
+def _find_oneapi_icx() -> bool:
+    try:
+        from backend.intel_gpu import find_oneapi_binary
+    except ImportError:
+        from intel_gpu import find_oneapi_binary  # type: ignore[import-untyped]
+    return find_oneapi_binary("icx") is not None
 
 
 # ── Full Hardware Detection ────────────────────────────────────────
@@ -585,40 +652,22 @@ def detect_hardware() -> HardwareProfile:
         except Exception:
             pass
 
-    intel_gpus = detect_intel_gpus(ram_available_mb=profile.ram_available_mb)
-    all_gpus.extend(intel_gpus)
+    all_gpus.extend(detect_intel_gpus(ram_available_mb=profile.ram_available_mb))
+    all_gpus.extend(detect_amd_gpus())
+    all_gpus.extend(detect_apple_gpus())
+    all_gpus.extend(detect_vulkan_gpus(already_found=all_gpus))
 
-    amd_gpus = detect_amd_gpus()
-    all_gpus.extend(amd_gpus)
+    # Single-subprocess probe for llama_cpp GPU offload + live ggml devices
+    probe = probe_llama_support()
+    profile.gpu_offload_supported = bool(probe.get("gpu_offload_supported", False))
+    ggml_devices = probe.get("ggml_devices", []) if probe.get("installed") else []
 
-    apple_gpus = detect_apple_gpus()
-    all_gpus.extend(apple_gpus)
-
-    vulkan_extras = detect_vulkan_gpus(already_found=all_gpus)
-    all_gpus.extend(vulkan_extras)
-
-    # Reconcile with live ggml device probe when llama_cpp is installed
-    gpu_check = verify_gpu_support()
-    profile.installed_backend = gpu_check.get("method", "unknown")
-    profile.gpu_offload_supported = bool(gpu_check.get("gpu_offload_supported", False))
-
-    ggml_devices = probe_ggml_devices() if gpu_check.get("installed") else []
     reconciled = reconcile_ggml_devices(all_gpus, ggml_devices)
     for idx, g in enumerate(reconciled):
         g.index = idx
 
-    profile.all_detected_gpus = reconciled
+    oneapi_available = _find_oneapi_icx() if any(g.vendor == "intel" for g in reconciled) else False
 
-    # Check Intel legacy metadata
-    for g in reconciled:
-        if g.vendor == "intel":
-            profile.intel_gpu_raw_name = g.name
-            from backend.intel_gpu import find_oneapi_binary
-
-            profile.oneapi_available = find_oneapi_binary("icx") is not None
-            break
-
-    # Select usable GPUs for llama.cpp
     usable = [
         g
         for g in reconciled
@@ -627,7 +676,6 @@ def detect_hardware() -> HardwareProfile:
     profile.usable_gpus = usable
 
     if usable:
-        # Prefer discrete over integrated, then most free VRAM
         best = max(
             usable,
             key=lambda g: (1 if g.gpu_type == "discrete" else 0, g.vram_free_mb, g.vram_total_mb),
@@ -637,11 +685,8 @@ def detect_hardware() -> HardwareProfile:
         profile.gpu_index = best.llama_index if best.llama_index is not None else 0
         profile.vram_total_mb = best.vram_total_mb
         profile.vram_free_mb = best.vram_free_mb
-        profile.recommended_gpu_layers = -1
-        # Flash attention supported across CUDA, Metal, ROCm, SYCL, and Vulkan in modern llama.cpp
         profile.flash_attn_supported = best.backend in ("cuda", "metal", "rocm", "sycl", "vulkan")
         profile.multi_gpu = len(usable) > 1
-        profile.total_vram_mb = sum(g.vram_total_mb for g in usable)
         profile.total_vram_free_mb = sum(g.vram_free_mb for g in usable)
 
         if len(usable) >= 2:
@@ -660,7 +705,6 @@ def detect_hardware() -> HardwareProfile:
         else:
             profile.gpu_backend = "none"
             profile.gpu_name = "No GPU - running on CPU"
-        profile.recommended_gpu_layers = 0
 
     profile.all_gpus = [
         {
@@ -683,7 +727,7 @@ def detect_hardware() -> HardwareProfile:
     has_hw_gpu = profile.gpu_backend not in ("none", "intel_no_oneapi")
     if has_hw_gpu and not profile.gpu_offload_supported:
         profile.backend_mismatch = True
-        if profile.oneapi_available and profile.gpu_backend == "sycl":
+        if oneapi_available and profile.gpu_backend == "sycl":
             profile.backend_mismatch_msg = (
                 f"GPU detected ({profile.gpu_name}) but llama-cpp-python needs to be "
                 "rebuilt with GPU support. Use 'Rebuild GPU Backend' to fix."
@@ -701,3 +745,40 @@ def detect_hardware() -> HardwareProfile:
         )
 
     return profile
+
+
+def recommend_install_backend() -> dict:
+    """Determine optimal llama-cpp-python backend to install using unified hardware detection."""
+    import struct
+
+    if struct.calcsize("P") * 8 != 64:
+        return {
+            "recommended_backend": "cpu",
+            "cuda_version": "",
+            "gpu_name": "32-bit Python (GPU unsupported)",
+            "vram_total_mb": 0,
+            "vram_free_mb": 0,
+            "cuda_driver_version": "",
+            "multi_gpu": False,
+        }
+
+    profile = detect_hardware()
+    backend = profile.gpu_backend
+    cuda_ver = ""
+
+    if backend == "cuda":
+        cuda_ver = cuda_wheel_slug(profile.cuda_driver_version)
+        if not cuda_ver:
+            backend = "vulkan" if shutil.which("vulkaninfo") else "cpu"
+    elif backend in ("none", "intel_no_oneapi"):
+        backend = "cpu"
+
+    return {
+        "recommended_backend": backend,
+        "cuda_version": cuda_ver,
+        "gpu_name": profile.gpu_name,
+        "vram_total_mb": profile.vram_total_mb,
+        "vram_free_mb": profile.vram_free_mb,
+        "cuda_driver_version": profile.cuda_driver_version,
+        "multi_gpu": profile.multi_gpu,
+    }

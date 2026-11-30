@@ -9,7 +9,7 @@ import gc
 import os
 import time
 from dataclasses import dataclass
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Optional
 
 from backend.config import (
@@ -23,6 +23,7 @@ from backend.config import (
     logger,
 )
 from backend.gguf_meta import (
+    estimate_fit_layers,
     estimate_kv_cache_mb,
     get_model_architecture,
 )
@@ -56,7 +57,6 @@ class ModelInfo:
     n_ubatch: int = 256
     flash_attn: bool = False
     kv_dtype: str = "f16"
-    swa_full: bool = False
     use_mmap: bool = True
     use_mlock: bool = False
     main_gpu: int = 0
@@ -82,14 +82,12 @@ class ChatModelManager:
     def __init__(self):
         if self._initialized:
             return
-        import threading
-
         self._model: Optional["Llama"] = None
         self._info = ModelInfo()
         self._hardware = HardwareProfile()
         self._hardware_timestamp: float = 0.0
-        self._load_lock = threading.RLock()
-        self._hardware_lock = threading.RLock()
+        self._load_lock = RLock()
+        self._hardware_lock = RLock()
         self._engine = InferenceEngine()
         self._arch_info: dict = {}
         self._initialized = True
@@ -97,10 +95,6 @@ class ChatModelManager:
     @staticmethod
     def detect_hardware() -> HardwareProfile:
         return detect_hardware()
-
-    @staticmethod
-    def verify_gpu_support() -> dict:
-        return verify_gpu_support()
 
     @staticmethod
     def _compute_buffer_reserve_mb(n_ubatch: int) -> int:
@@ -119,39 +113,20 @@ class ChatModelManager:
         arch_info: dict,
         n_ctx: int,
         kv_dtype: str,
-        swa_full: bool,
         n_ubatch: int,
     ) -> int:
         if profile.gpu_backend in ("none", "intel_no_oneapi") or not profile.usable_gpus:
             return 0
-
         vram_free = self._effective_vram_mb(profile)
-        if vram_free == 0:
-            return -1
-
-        block_count = arch_info.get("block_count", 0)
-        if block_count == 0:
-            needed = file_size_mb * 1.2 + self._compute_buffer_reserve_mb(n_ubatch)
-            if vram_free >= needed:
-                return -1
-            return max(1, int(32 * (vram_free / needed)))
-
-        kv_mb = estimate_kv_cache_mb(arch_info, n_ctx=n_ctx, kv_dtype=kv_dtype, swa_full=swa_full)
-        compute_mb = self._compute_buffer_reserve_mb(n_ubatch)
-        per_layer_mb = file_size_mb / (block_count + 2) if file_size_mb > 0 else 0.0
-        if per_layer_mb <= 0:
-            return -1
-
-        available_for_weights = vram_free - kv_mb - compute_mb
-        if available_for_weights <= per_layer_mb:
-            return 0
-
-        layers_that_fit = int(available_for_weights / per_layer_mb)
-        if layers_that_fit >= block_count:
-            return -1
-
-        min_useful = max(1, block_count // 20)
-        return 0 if layers_that_fit < min_useful else layers_that_fit
+        return estimate_fit_layers(
+            file_size_mb=file_size_mb,
+            vram_free_mb=vram_free,
+            arch_info=arch_info,
+            n_ctx=n_ctx,
+            kv_dtype=kv_dtype,
+            compute_mb=self._compute_buffer_reserve_mb(n_ubatch),
+            min_layers=0,
+        )
 
     def _calculate_optimal_context(
         self,
@@ -160,7 +135,6 @@ class ChatModelManager:
         arch_info: dict,
         n_gpu_layers: int,
         kv_dtype: str,
-        swa_full: bool,
         n_ubatch: int,
     ) -> int:
         native_ctx = arch_info.get("context_length", 0)
@@ -179,7 +153,7 @@ class ChatModelManager:
         candidates = sorted(set(candidates), reverse=True)
 
         for ctx in candidates:
-            kv_mb = estimate_kv_cache_mb(arch_info, n_ctx=ctx, kv_dtype=kv_dtype, swa_full=swa_full)
+            kv_mb = estimate_kv_cache_mb(arch_info, n_ctx=ctx, kv_dtype=kv_dtype, swa_full=False)
             if kv_mb <= 0:
                 return min(native_ctx, 4096)
 
@@ -210,22 +184,62 @@ class ChatModelManager:
         profile: HardwareProfile,
         arch_info: dict,
         flash_attn: bool,
-        swa_full: bool,
         n_ubatch: int,
     ) -> str:
-        """Use q8_0 KV cache when flash_attn is available and VRAM is tight or model is large."""
+        """Use q8_0 KV cache when flash_attn is available and VRAM is tight."""
         if not flash_attn:
             return "f16"
         vram_free = self._effective_vram_mb(profile)
         if vram_free <= 0:
             return "f16"
 
-        # If model + f16 8K KV leaves tight VRAM (<25% margin), enable q8_0 KV cache
-        f16_kv_8k = estimate_kv_cache_mb(arch_info, 8192, kv_dtype="f16", swa_full=swa_full)
+        f16_kv_8k = estimate_kv_cache_mb(arch_info, 8192, kv_dtype="f16", swa_full=False)
         compute_mb = self._compute_buffer_reserve_mb(n_ubatch)
         if file_size_mb + f16_kv_8k + compute_mb > vram_free * 0.85:
             return "q8_0"
         return "f16"
+
+    def _select_context_and_layers(
+        self,
+        file_size_mb: float,
+        profile: HardwareProfile,
+        arch_info: dict,
+        kv_dtype: str,
+        n_ubatch: int,
+    ) -> tuple[int, int]:
+        """Pick balanced (n_ctx, n_gpu_layers) in one deterministic pass."""
+        native_ctx = arch_info.get("context_length", 0) or 4096
+        min_chat_ctx = min(native_ctx, 4096)
+        target_ctx = max(min_chat_ctx, min(native_ctx, 8192))
+
+        n_gpu_layers = self._calculate_gpu_layers(
+            file_size_mb, profile, arch_info, target_ctx, kv_dtype, n_ubatch
+        )
+
+        # If target_ctx pushed GPU layers to 0 on a GPU host, step context down to keep GPU offload
+        if n_gpu_layers == 0 and profile.usable_gpus:
+            for trial_ctx in (8192, 4096, 2048):
+                if trial_ctx > min(native_ctx, MAX_PRACTICAL_CTX):
+                    continue
+                trial_layers = self._calculate_gpu_layers(
+                    file_size_mb, profile, arch_info, trial_ctx, kv_dtype, n_ubatch
+                )
+                if trial_layers != 0:
+                    return trial_ctx, trial_layers
+
+        optimal_ctx = self._calculate_optimal_context(
+            file_size_mb, profile, arch_info, n_gpu_layers, kv_dtype, n_ubatch
+        )
+        if n_gpu_layers == 0:
+            return optimal_ctx, 0
+
+        optimal_ctx = max(optimal_ctx, min_chat_ctx)
+        re_layers = self._calculate_gpu_layers(
+            file_size_mb, profile, arch_info, optimal_ctx, kv_dtype, n_ubatch
+        )
+        if re_layers == 0:
+            return target_ctx, n_gpu_layers
+        return optimal_ctx, re_layers
 
     def load_model(self, model_path: str) -> ModelInfo:
         """Load a GGUF model with GGML-accurate device mapping and KV-quantized auto-tuning."""
@@ -301,57 +315,15 @@ class ChatModelManager:
         opt_mmap = True
         opt_mlock = profile.ram_available_mb > (file_size_mb * 1.5 + 2048)
         has_swa = (arch_info.get("sliding_window", 0) or 0) > 0
-        swa_full = False  # Always prefer memory-efficient bounded SWA when supported
-
         kv_dtype = self._choose_kv_dtype(
-            file_size_mb, profile, arch_info, opt_flash, swa_full, opt_ubatch
+            file_size_mb, profile, arch_info, opt_flash, opt_ubatch
         )
-
-        # Iterative GPU layers <-> context convergence with a usable chat context floor
-        min_chat_ctx = min(arch_info.get("context_length", 4096) or 4096, 4096)
-        preliminary_ctx = min(arch_info.get("context_length", 4096) or 4096, MAX_PRACTICAL_CTX)
-        n_ctx = max(min_chat_ctx, min(preliminary_ctx, 8192))
-        n_gpu_layers = self._calculate_gpu_layers(
-            file_size_mb, profile, arch_info, n_ctx, kv_dtype, swa_full, opt_ubatch
+        n_ctx, n_gpu_layers = self._select_context_and_layers(
+            file_size_mb, profile, arch_info, kv_dtype, opt_ubatch
         )
-
-        for _ in range(3):
-            new_ctx = self._calculate_optimal_context(
-                file_size_mb, profile, arch_info, n_gpu_layers, kv_dtype, swa_full, opt_ubatch
-            )
-            # Never squeeze context below min_chat_ctx just to pack 1-2 extra layers onto GPU
-            new_ctx = max(new_ctx, min_chat_ctx)
-            new_layers = self._calculate_gpu_layers(
-                file_size_mb, profile, arch_info, new_ctx, kv_dtype, swa_full, opt_ubatch
-            )
-            if new_ctx == n_ctx and new_layers == n_gpu_layers:
-                break
-            n_ctx, n_gpu_layers = new_ctx, new_layers
-
-        # Final context clamp if even 0-layer CPU mode cannot afford min_chat_ctx
-        n_ctx = min(
-            n_ctx,
-            max(
-                min_chat_ctx,
-                self._calculate_optimal_context(
-                    file_size_mb, profile, arch_info, n_gpu_layers, kv_dtype, swa_full, opt_ubatch
-                ),
-            ),
-        )
-
-        # If huge context forced 0 GPU layers, step context down to recover GPU offload
-        if n_gpu_layers == 0 and profile.usable_gpus:
-            for trial_ctx in (8192, 4096, 2048):
-                trial_layers = self._calculate_gpu_layers(
-                    file_size_mb, profile, arch_info, trial_ctx, kv_dtype, swa_full, opt_ubatch
-                )
-                if trial_layers != 0:
-                    n_gpu_layers = trial_layers
-                    n_ctx = trial_ctx
-                    break
 
         if n_gpu_layers != 0 and not profile.gpu_offload_supported:
-            live_check = self.verify_gpu_support()
+            live_check = verify_gpu_support()
             if not live_check.get("gpu_offload_supported", False):
                 logger.warning("Installed llama_cpp lacks GPU offload; forcing CPU mode.")
                 n_gpu_layers = 0
@@ -459,7 +431,6 @@ class ChatModelManager:
             n_ubatch=opt_ubatch,
             flash_attn=chosen_attempt["flash_attn"],
             kv_dtype=chosen_attempt["kv_dtype"],
-            swa_full=False,
             use_mmap=opt_mmap,
             use_mlock=chosen_attempt["use_mlock"],
             main_gpu=profile.gpu_index,
@@ -584,6 +555,11 @@ class ChatModelManager:
             "main_gpu": info.main_gpu,
             "split_mode": info.split_mode,
         }
+
+    def invalidate_hardware_cache(self) -> None:
+        """Force the next hardware query or model load to re-scan hardware."""
+        with self._hardware_lock:
+            self._hardware_timestamp = 0.0
 
     def get_hardware_info(self, force: bool = False) -> dict:
         with self._hardware_lock:
