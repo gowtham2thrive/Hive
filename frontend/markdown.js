@@ -1,104 +1,142 @@
 /**
- * markdown.js — Lightweight Markdown-to-HTML converter for Hive Chat.
- * Supports: headings, bold, italic, inline code, code blocks, lists, links, blockquotes, tables, horizontal rules.
- * Sanitizes output to prevent XSS.
+ * markdown.js — Safe, single-pass Markdown-to-HTML converter for Hive.
+ *
+ * Fixes over v1 & Reference:
+ *  - Single-pass lexer protects BOTH strings and comments before keyword/number spans
+ *    (eliminates broken HTML attributes like <span class="hl-string">"hl-keyword"</span>).
+ *  - Blocks dangerous link protocols (javascript:, data:, vbscript:).
+ *  - Supports balanced single-level parens in URLs (e.g. Wikipedia links).
+ *  - Safari-safe italic matching without lookbehind.
+ *  - Handles markdown tables with or without trailing pipes and single header rows.
+ *  - No inline onclick strings — copy buttons are handled via delegated listeners.
  */
 
-const MarkdownRenderer = (() => {
-    /**
-     * Escape HTML special characters to prevent XSS.
-     */
+export const MarkdownRenderer = (() => {
     function escapeHtml(text) {
+        if (!text) return '';
         const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' };
-        return text.replace(/[&<>"']/g, c => map[c]);
+        return String(text).replace(/[&<>"']/g, (c) => map[c]);
     }
 
-    /**
-     * Render inline markdown (bold, italic, code, links, strikethrough).
-     */
+    function sanitizeUrl(rawUrl) {
+        const trimmed = (rawUrl || '').trim();
+        if (!trimmed) return '#';
+        if (trimmed.startsWith('#') || trimmed.startsWith('/')) return trimmed;
+        try {
+            const parsed = new URL(trimmed, 'https://localhost');
+            if (['http:', 'https:', 'mailto:'].includes(parsed.protocol)) {
+                return trimmed;
+            }
+        } catch {
+            return '#';
+        }
+        return '#';
+    }
+
     function renderInline(text) {
         let result = escapeHtml(text);
 
-        // Inline code (must come before bold/italic to avoid conflicts)
-        result = result.replace(/`([^`]+?)`/g, '<code class="md-inline-code">$1</code>');
+        // Protect inline code spans first so bold/italic/links don't mutate code
+        const inlineCodes = [];
+        result = result.replace(/`([^`]+?)`/g, (_, code) => {
+            const idx = inlineCodes.length;
+            inlineCodes.push(`<code class="md-inline-code">${code}</code>`);
+            return `\x00ICODE${idx}\x00`;
+        });
 
-        // Bold + Italic
-        result = result.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-
-        // Bold
-        result = result.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-
-        // Italic
-        result = result.replace(/\*(.+?)\*/g, '<em>$1</em>');
-
-        // Strikethrough
-        result = result.replace(/~~(.+?)~~/g, '<del>$1</del>');
-
-        // Links [text](url)
+        // Links [label](url) allowing one level of balanced parentheses in URLs
         result = result.replace(
-            /\[([^\]]+)\]\(([^)]+)\)/g,
-            '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+            /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g,
+            (_, label, url) => {
+                const safe = escapeHtml(sanitizeUrl(url.replace(/&amp;/g, '&')));
+                return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+            }
         );
 
+        // Bold + Italic
+        result = result.replace(/\*\*\*(\S(?:.*?\S)?)\*\*\*/g, '<strong><em>$1</em></strong>');
+        // Bold
+        result = result.replace(/\*\*(\S(?:.*?\S)?)\*\*/g, '<strong>$1</strong>');
+        // Safari-safe italic (no lookbehind)
+        result = result.replace(/\*(\S(?:[^*]*?\S)?)\*/g, '<em>$1</em>');
+        // Strikethrough
+        result = result.replace(/~~(\S(?:.*?\S)?)~~/g, '<del>$1</del>');
+
+        // Restore inline code placeholders
+        result = result.replace(/\x00ICODE(\d+)\x00/g, (_, idx) => inlineCodes[Number(idx)]);
         return result;
     }
 
-    /**
-     * Simple syntax highlighting for code blocks.
-     */
     function highlightCode(code, lang) {
         let escaped = escapeHtml(code);
-
-        const keywords = {
-            'python': /\b(def|class|import|from|return|if|elif|else|for|while|try|except|finally|with|as|yield|lambda|pass|break|continue|and|or|not|in|is|None|True|False|self|async|await|raise|print)\b/g,
-            'javascript': /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|console|document|window)\b/g,
-            'js': /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|console|document|window)\b/g,
-            'typescript': /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|interface|type|enum|implements|public|private|protected|readonly|abstract)\b/g,
-            'html': /(&lt;\/?)([\w-]+)/g,
-            'css': /\b(color|background|margin|padding|border|font|display|position|width|height|flex|grid|transition|animation|transform|opacity|z-index|overflow|cursor|text-align)\b/g,
-            'bash': /\b(sudo|apt|pip|npm|cd|ls|mkdir|rm|cp|mv|echo|cat|grep|chmod|chown|curl|wget|git|docker|python|node)\b/g,
-            'shell': /\b(sudo|apt|pip|npm|cd|ls|mkdir|rm|cp|mv|echo|cat|grep|chmod|chown|curl|wget|git|docker|python|node)\b/g,
-        };
-
         const normalizedLang = (lang || '').toLowerCase().trim();
 
+        const keywords = {
+            python: /\b(def|class|import|from|return|if|elif|else|for|while|try|except|finally|with|as|yield|lambda|pass|break|continue|and|or|not|in|is|None|True|False|self|async|await|raise|print)\b/g,
+            javascript: /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|console|document|window)\b/g,
+            js: /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|console|document|window)\b/g,
+            typescript: /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|interface|type|enum|implements|public|private|protected|readonly|abstract)\b/g,
+            ts: /\b(const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|class|extends|new|this|super|import|export|default|from|try|catch|finally|throw|async|await|typeof|instanceof|null|undefined|true|false|interface|type|enum|implements|public|private|protected|readonly|abstract)\b/g,
+            html: /(&lt;\/?)([\w-]+)/g,
+            css: /\b(color|background|margin|padding|border|font|display|position|width|height|flex|grid|transition|animation|transform|opacity|z-index|overflow|cursor|text-align)\b/g,
+            bash: /\b(sudo|apt|pip|npm|cd|ls|mkdir|rm|cp|mv|echo|cat|grep|chmod|chown|curl|wget|git|docker|python|node|uvicorn)\b/g,
+            shell: /\b(sudo|apt|pip|npm|cd|ls|mkdir|rm|cp|mv|echo|cat|grep|chmod|chown|curl|wget|git|docker|python|node|uvicorn)\b/g,
+            sh: /\b(sudo|apt|pip|npm|cd|ls|mkdir|rm|cp|mv|echo|cat|grep|chmod|chown|curl|wget|git|docker|python|node|uvicorn)\b/g,
+            rust: /\b(fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|Some|None|Ok|Err|async|await)\b/g,
+            go: /\b(func|var|const|type|struct|interface|package|import|return|if|else|for|range|switch|case|defer|go|chan|select|nil|true|false)\b/g,
+            sql: /\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|INDEX|JOIN|LEFT|ON|ORDER|BY|GROUP|LIMIT|AS|AND|OR|NOT|NULL)\b/gi,
+        };
+
+        // Step 1: Extract strings & comments into placeholders (zero HTML emitted yet)
+        const tokens = [];
+        const stash = (cls, text) => {
+            const idx = tokens.length;
+            tokens.push(`<span class="${cls}">${text}</span>`);
+            return `\x00TOK${idx}\x00`;
+        };
+
+        escaped = escaped.replace(
+            /(&quot;(?:\\.|(?!&quot;).)*&quot;|&#039;(?:\\.|(?!&#039;).)*&#039;|\/\/[^\n]*|#[^\n]*)/g,
+            (match) => stash(match.startsWith('//') || match.startsWith('#') ? 'hl-comment' : 'hl-string', match)
+        );
+
+        // Step 2: Language keywords into placeholders (so `class=` HTML attrs aren't emitted until Step 4)
         if (keywords[normalizedLang]) {
-            escaped = escaped.replace(keywords[normalizedLang], '<span class="hl-keyword">$&</span>');
+            if (normalizedLang === 'html') {
+                escaped = escaped.replace(keywords.html, (_, open, tag) => `${open}${stash('hl-keyword', tag)}`);
+            } else {
+                escaped = escaped.replace(keywords[normalizedLang], (m) => stash('hl-keyword', m));
+            }
         }
 
-        // Strings (double and single quoted)
-        escaped = escaped.replace(/(["'])(?:(?=(\\?))\2.)*?\1/g, '<span class="hl-string">$&</span>');
+        // Step 3: Numbers into placeholders (avoid matching digits inside \x00TOK123\x00!)
+        escaped = escaped.replace(/\x00TOK\d+\x00|\b(\d+(?:\.\d+)?)\b/g, (m, num) =>
+            num !== undefined ? stash('hl-number', num) : m
+        );
 
-        // Comments (single-line)
-        escaped = escaped.replace(/(\/\/.*$|#.*$)/gm, '<span class="hl-comment">$&</span>');
-
-        // Numbers
-        escaped = escaped.replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-number">$&</span>');
-
+        // Step 4: Expand all placeholders in one pass
+        escaped = escaped.replace(/\x00TOK(\d+)\x00/g, (_, idx) => tokens[Number(idx)]);
         return escaped;
     }
 
-    /**
-     * Parse a markdown table block into HTML.
-     */
     function parseTable(lines) {
-        const rows = lines.filter(l => l.trim() && !l.trim().match(/^\|[\s\-:|]+\|?$/));
+        const rows = lines.filter((l) => l.trim() && !l.trim().match(/^\|?[\s\-:|]+\|?$/));
         if (rows.length === 0) return '';
 
         let html = '<div class="md-table-wrapper"><table class="md-table">';
+        const hasBody = rows.length > 1;
 
         rows.forEach((row, i) => {
-            let cells = row.split('|').map(c => c.trim());
+            const cells = row.split('|').map((c) => c.trim());
             if (cells.length > 0 && cells[0] === '') cells.shift();
             if (cells.length > 0 && cells[cells.length - 1] === '') cells.pop();
-            
-            const tag = i === 0 ? 'th' : 'td';
 
+            const tag = i === 0 ? 'th' : 'td';
             if (i === 0) html += '<thead>';
             if (i === 1) html += '<tbody>';
 
             html += '<tr>';
-            cells.forEach(cell => {
+            cells.forEach((cell) => {
                 html += `<${tag}>${renderInline(cell)}</${tag}>`;
             });
             html += '</tr>';
@@ -106,13 +144,11 @@ const MarkdownRenderer = (() => {
             if (i === 0) html += '</thead>';
         });
 
-        html += '</tbody></table></div>';
+        if (hasBody) html += '</tbody>';
+        html += '</table></div>';
         return html;
     }
 
-    /**
-     * Main render function: converts markdown string to HTML.
-     */
     function render(markdown) {
         if (!markdown) return '';
 
@@ -124,30 +160,31 @@ const MarkdownRenderer = (() => {
             const line = lines[i];
             const trimmed = line.trim();
 
-            // ── Code blocks ───────────────────────────────
-            if (trimmed.startsWith('```')) {
+            // Code blocks (``` or ~~~)
+            if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+                const fence = trimmed.slice(0, 3);
                 const lang = trimmed.slice(3).trim();
                 const codeLines = [];
                 i++;
-                while (i < lines.length && !lines[i].trim().startsWith('```')) {
+                while (i < lines.length && !lines[i].trim().startsWith(fence)) {
                     codeLines.push(lines[i]);
                     i++;
                 }
-                if (i < lines.length) i++; // skip closing ``` if present
+                if (i < lines.length) i++;
                 const code = codeLines.join('\n');
                 const highlighted = highlightCode(code, lang);
                 htmlParts.push(
                     `<div class="md-code-block">` +
                     `<div class="md-code-header">` +
                     `<span class="md-code-lang">${escapeHtml(lang || 'text')}</span>` +
-                    `<button class="md-copy-btn" onclick="navigator.clipboard.writeText(this.closest('.md-code-block').querySelector('code').textContent).then(()=>{this.textContent='Copied!';setTimeout(()=>this.textContent='Copy',1500)})">Copy</button>` +
+                    `<button type="button" class="md-copy-btn">Copy</button>` +
                     `</div>` +
                     `<pre><code>${highlighted}</code></pre></div>`
                 );
                 continue;
             }
 
-            // ── Tables ────────────────────────────────────
+            // Tables
             if (trimmed.startsWith('|')) {
                 const tableLines = [];
                 while (i < lines.length && lines[i].trim().startsWith('|')) {
@@ -158,7 +195,7 @@ const MarkdownRenderer = (() => {
                 continue;
             }
 
-            // ── Headings ──────────────────────────────────
+            // Headings
             const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
             if (headingMatch) {
                 const level = headingMatch[1].length;
@@ -167,14 +204,14 @@ const MarkdownRenderer = (() => {
                 continue;
             }
 
-            // ── Horizontal rule ───────────────────────────
+            // Horizontal rule
             if (trimmed.match(/^(-{3,}|\*{3,}|_{3,})$/)) {
                 htmlParts.push('<hr class="md-hr">');
                 i++;
                 continue;
             }
 
-            // ── Blockquote ────────────────────────────────
+            // Blockquote
             if (trimmed.startsWith('>')) {
                 const quoteLines = [];
                 while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -185,39 +222,46 @@ const MarkdownRenderer = (() => {
                 continue;
             }
 
-            // ── Unordered list ────────────────────────────
+            // Unordered list
             if (trimmed.match(/^[-*+]\s+/)) {
                 const listItems = [];
                 while (i < lines.length && lines[i].trim().match(/^[-*+]\s+/)) {
                     listItems.push(lines[i].trim().replace(/^[-*+]\s+/, ''));
                     i++;
                 }
-                const items = listItems.map(item => `<li>${renderInline(item)}</li>`).join('');
-                htmlParts.push(`<ul class="md-list">${items}</ul>`);
+                htmlParts.push(`<ul class="md-list">${listItems.map((item) => `<li>${renderInline(item)}</li>`).join('')}</ul>`);
                 continue;
             }
 
-            // ── Ordered list ──────────────────────────────
+            // Ordered list
             if (trimmed.match(/^\d+\.\s+/)) {
                 const listItems = [];
                 while (i < lines.length && lines[i].trim().match(/^\d+\.\s+/)) {
                     listItems.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
                     i++;
                 }
-                const items = listItems.map(item => `<li>${renderInline(item)}</li>`).join('');
-                htmlParts.push(`<ol class="md-list">${items}</ol>`);
+                htmlParts.push(`<ol class="md-list">${listItems.map((item) => `<li>${renderInline(item)}</li>`).join('')}</ol>`);
                 continue;
             }
 
-            // ── Empty line ────────────────────────────────
             if (trimmed === '') {
                 i++;
                 continue;
             }
 
-            // ── Paragraph ─────────────────────────────────
+            // Paragraph
             const paraLines = [];
-            while (i < lines.length && lines[i].trim() !== '' && !lines[i].trim().startsWith('#') && !lines[i].trim().startsWith('```') && !lines[i].trim().startsWith('|') && !lines[i].trim().startsWith('>') && !lines[i].trim().match(/^[-*+]\s+/) && !lines[i].trim().match(/^\d+\.\s+/)) {
+            while (
+                i < lines.length &&
+                lines[i].trim() !== '' &&
+                !lines[i].trim().startsWith('#') &&
+                !lines[i].trim().startsWith('```') &&
+                !lines[i].trim().startsWith('~~~') &&
+                !lines[i].trim().startsWith('|') &&
+                !lines[i].trim().startsWith('>') &&
+                !lines[i].trim().match(/^[-*+]\s+/) &&
+                !lines[i].trim().match(/^\d+\.\s+/)
+            ) {
                 paraLines.push(lines[i].trim());
                 i++;
             }
@@ -229,5 +273,7 @@ const MarkdownRenderer = (() => {
         return htmlParts.join('\n');
     }
 
-    return { render, escapeHtml, renderInline };
+    return { render, escapeHtml, renderInline, sanitizeUrl };
 })();
+
+export default MarkdownRenderer;

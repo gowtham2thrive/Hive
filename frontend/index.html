@@ -253,10 +253,43 @@
         <div class="chat-loading-text">Loading model…</div>
     </div>
 
-    <script src="markdown.js"></script>
-    <script src="app.js"></script>
-    <script>
-        feather.replace();
-    </script>
+    <!-- SSE GPU Rebuild Modal -->
+    <div id="gpuRebuildModal" class="gpu-modal-overlay">
+        <div class="gpu-modal">
+            <div class="gpu-modal-header">
+                <h2><span>⚡</span> GPU Acceleration Build</h2>
+                <button id="gpuModalClose" class="gpu-modal-close" title="Close">✕</button>
+            </div>
+            <div class="gpu-steps">
+                <div class="gpu-step active" id="gpuStepPrerequisites">
+                    <div class="gpu-step-num">1</div>
+                    <span>Prerequisites</span>
+                </div>
+                <div class="gpu-step-line" id="gpuLine1"></div>
+                <div class="gpu-step" id="gpuStepBuild">
+                    <div class="gpu-step-num">2</div>
+                    <span>Build</span>
+                </div>
+                <div class="gpu-step-line" id="gpuLine2"></div>
+                <div class="gpu-step" id="gpuStepVerify">
+                    <div class="gpu-step-num">3</div>
+                    <span>Verify</span>
+                </div>
+            </div>
+            <div>
+                <div class="gpu-modal-progress-bar">
+                    <div class="gpu-modal-progress-fill" id="gpuModalFill"></div>
+                </div>
+                <div class="gpu-modal-status-text" id="gpuModalStatus">Preparing…</div>
+            </div>
+            <div>
+                <button id="gpuLogToggle" class="gpu-log-toggle" style="display: none;">▸ Build Log</button>
+                <pre id="gpuModalLog" class="gpu-modal-log" style="display: none;"></pre>
+            </div>
+            <div id="gpuModalActions" class="gpu-modal-actions"></div>
+        </div>
+    </div>
+
+    <script type="module" src="app.js"></script>
 </body>
 </html>

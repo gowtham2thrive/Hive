@@ -1911,88 +1911,411 @@ h3.md-heading { font-size: 1.1rem; }
     font-size: 0.9rem;
 }
 
- / *   R e s p o n s i v e   L a y o u t   * / 
- @ m e d i a   ( m a x - w i d t h :   7 6 8 p x )   { 
-         . a p p - w r a p p e r   { 
-                 f l e x - d i r e c t i o n :   c o l u m n - r e v e r s e ; 
-         } 
-         . a p p - n a v   { 
-                 w i d t h :   1 0 0 % ; 
-                 h e i g h t :   7 0 p x ; 
-                 f l e x - d i r e c t i o n :   r o w ; 
-                 p a d d i n g :   0 ; 
-                 b o r d e r - r i g h t :   n o n e ; 
-                 b o r d e r - t o p :   1 p x   s o l i d   v a r ( - - b o r d e r - s t r o n g ) ; 
-                 z - i n d e x :   1 0 0 ; 
-         } 
-         . n a v - b r a n d ,   . n a v - f o o t e r   { 
-                 d i s p l a y :   n o n e   ! i m p o r t a n t ; 
-         } 
-         . n a v - l i n k s   { 
-                 f l e x - d i r e c t i o n :   r o w ; 
-                 w i d t h :   1 0 0 % ; 
-                 j u s t i f y - c o n t e n t :   s p a c e - a r o u n d ; 
-                 g a p :   0 ; 
-         } 
-         . n a v - l i n k   { 
-                 f l e x :   1 ; 
-                 b o r d e r - r a d i u s :   0 ; 
-                 p a d d i n g :   0 . 5 r e m ; 
-         } 
-         . n a v - l i n k   s p a n   { 
-                 f o n t - s i z e :   0 . 7 r e m ; 
-         } 
-         
-         # v i e w - d i s c o v e r . w o r k s p a c e - v i e w   { 
-                 f l e x - d i r e c t i o n :   c o l u m n ; 
-         } 
-         . s i d e b a r   { 
-                 w i d t h :   1 0 0 % ; 
-                 h e i g h t :   4 0 v h ; 
-                 b o r d e r - r i g h t :   n o n e ; 
-                 b o r d e r - b o t t o m :   1 p x   s o l i d   v a r ( - - b o r d e r - s u b t l e ) ; 
-         } 
-         . m a i n - c o n t e n t   { 
-                 w i d t h :   1 0 0 % ; 
-                 f l e x :   1 ; 
-                 m i n - w i d t h :   0 ; 
-         } 
-         
-         . c h a t - l a y o u t   { 
-                 f l e x - d i r e c t i o n :   c o l u m n ; 
-         } 
-         . c h a t - s i d e b a r   { 
-                 w i d t h :   1 0 0 % ; 
-                 h e i g h t :   3 0 v h ; 
-                 b o r d e r - r i g h t :   n o n e ; 
-                 b o r d e r - b o t t o m :   1 p x   s o l i d   v a r ( - - b o r d e r - s u b t l e ) ; 
-         } 
-         . c h a t - m a i n - a r e a   { 
-                 w i d t h :   1 0 0 % ; 
-                 h e i g h t :   5 0 v h ; 
-                 m i n - w i d t h :   0 ; 
-         } 
-         . c h a t - s e t t i n g s - p a n e l   { 
-                 w i d t h :   1 0 0 % ; 
-                 h e i g h t :   a u t o ; 
-                 b o r d e r - l e f t :   n o n e ; 
-                 b o r d e r - t o p :   1 p x   s o l i d   v a r ( - - b o r d e r - s u b t l e ) ; 
-         } 
-         
-         . d o w n l o a d s - p a g e - h e a d e r   { 
-                 f l e x - d i r e c t i o n :   c o l u m n ; 
-                 a l i g n - i t e m s :   f l e x - s t a r t ; 
-         } 
-         . d o w n l o a d - p a t h - s e l e c t o r   { 
-                 w i d t h :   1 0 0 % ; 
-         } 
-         . d o w n l o a d - p a t h - s e l e c t o r   i n p u t   { 
-                 f l e x :   1 ; 
-         } 
-         
-         . c h a t - m e s s a g e   { 
-                 m a x - w i d t h :   9 5 % ; 
-         } 
- } 
-  
- 
+/* ── Discover File Metadata & Fit Badges ──────────────────────── */
+
+.file-item-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    margin-left: auto;
+    margin-right: 0.75rem;
+}
+
+.file-badge {
+    font-size: 0.7rem;
+    font-weight: 500;
+    padding: 0.15rem 0.45rem;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.file-badge.quant {
+    color: var(--text-primary);
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.file-badge.fit-fits_gpu {
+    background: var(--success-bg);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: var(--success);
+}
+
+.file-badge.fit-partial_gpu {
+    background: var(--accent-bg);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: var(--accent);
+}
+
+.file-badge.fit-exceeds_ram {
+    background: var(--error-bg);
+    border-color: rgba(239, 68, 68, 0.35);
+    color: var(--error);
+}
+
+/* ── Download Speed / ETA & Perf Telemetry ────────────────────── */
+
+.download-speed-meta {
+    font-size: 0.74rem;
+    color: var(--accent);
+    margin-top: 0.35rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.chat-msg-metrics {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.45rem;
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    opacity: 0.8;
+    font-family: 'JetBrains Mono', monospace;
+}
+
+.chat-elapsed-timer {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    margin-left: 0.4rem;
+    display: none;
+}
+
+.chat-elapsed-timer.cancelling {
+    color: var(--accent);
+}
+
+/* ── Multi-GPU Inventory Cards ────────────────────────────────── */
+
+.gpu-inventory-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    margin-top: 0.4rem;
+}
+
+.gpu-inventory-item {
+    padding: 0.45rem 0.55rem;
+    border-radius: var(--radius-sm);
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--border-subtle);
+}
+
+.gpu-inventory-item.excluded {
+    opacity: 0.65;
+}
+
+.gpu-item-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+    color: var(--text-primary);
+    margin-bottom: 0.25rem;
+}
+
+.gpu-item-details {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    font-size: 0.68rem;
+}
+
+.gpu-pill {
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
+}
+
+.gpu-pill.active {
+    background: var(--success-bg);
+    color: var(--success);
+}
+
+.gpu-pill.excluded {
+    background: rgba(245, 158, 11, 0.12);
+    color: var(--accent);
+}
+
+/* ── SSE GPU Rebuild Modal ────────────────────────────────────── */
+
+.gpu-modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 5, 5, 0.78);
+    backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 800;
+    padding: 1rem;
+}
+
+.gpu-modal-overlay.visible {
+    display: flex;
+}
+
+.gpu-modal {
+    width: 100%;
+    max-width: 520px;
+    background: #121215;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 1.5rem;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.gpu-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 1.2rem;
+}
+
+.gpu-modal-header h2 {
+    font-size: 1.1rem;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.gpu-modal-close {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 1rem;
+    padding: 0.25rem 0.45rem;
+    border-radius: var(--radius-sm);
+}
+
+.gpu-modal-close:hover {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.gpu-steps {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 1.25rem;
+}
+
+.gpu-step {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+.gpu-step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.72rem;
+}
+
+.gpu-step.active {
+    color: var(--accent);
+}
+
+.gpu-step.active .gpu-step-num {
+    border-color: var(--accent);
+    background: var(--accent-bg);
+}
+
+.gpu-step.done {
+    color: var(--success);
+}
+
+.gpu-step.done .gpu-step-num {
+    border-color: var(--success);
+    background: var(--success-bg);
+}
+
+.gpu-step.error {
+    color: var(--error);
+}
+
+.gpu-step.error .gpu-step-num {
+    border-color: var(--error);
+    background: var(--error-bg);
+}
+
+.gpu-step-line {
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle);
+}
+
+.gpu-step-line.done {
+    background: var(--success);
+}
+
+.gpu-modal-progress-bar {
+    height: 6px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+    overflow: hidden;
+    margin-bottom: 0.65rem;
+}
+
+.gpu-modal-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent), #fbbf24);
+    transition: width 0.25s ease;
+}
+
+.gpu-modal-status-text {
+    font-size: 0.84rem;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    margin-bottom: 0.8rem;
+}
+
+.gpu-modal-status-text.success {
+    color: var(--success);
+}
+
+.gpu-modal-status-text.error {
+    color: var(--error);
+}
+
+.gpu-log-toggle {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 0.78rem;
+    padding: 0.25rem 0;
+}
+
+.gpu-modal-log {
+    margin-top: 0.5rem;
+    max-height: 200px;
+    overflow: auto;
+    background: #08080a;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.65rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    color: #d4d4d8;
+    white-space: pre-wrap;
+}
+
+.gpu-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    margin-top: 1rem;
+}
+
+.gpu-modal-btn {
+    padding: 0.45rem 0.9rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    font-size: 0.82rem;
+}
+
+.gpu-modal-btn.success {
+    background: var(--success);
+    border-color: var(--success);
+    color: #050505;
+    font-weight: 600;
+}
+
+.gpu-modal-btn.danger {
+    background: var(--error-bg);
+    border-color: var(--error);
+    color: var(--error);
+}
+
+/* ── Responsive Layout ────────────────────────────────────────── */
+
+@media (max-width: 768px) {
+    .app-wrapper {
+        flex-direction: column-reverse;
+    }
+    .app-nav {
+        width: 100%;
+        height: 70px;
+        flex-direction: row;
+        padding: 0;
+        border-right: none;
+        border-top: 1px solid var(--border-strong);
+        z-index: 100;
+    }
+    .nav-brand, .nav-footer {
+        display: none !important;
+    }
+    .nav-links {
+        flex-direction: row;
+        width: 100%;
+        justify-content: space-around;
+        gap: 0;
+    }
+    .nav-link {
+        flex: 1;
+        border-radius: 0;
+        padding: 0.5rem;
+    }
+    .nav-link span {
+        font-size: 0.7rem;
+    }
+    #view-discover.workspace-view {
+        flex-direction: column;
+    }
+    .sidebar {
+        width: 100%;
+        height: 40vh;
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+    }
+    .main-content {
+        width: 100%;
+        flex: 1;
+        min-width: 0;
+    }
+    #view-chat.workspace-view {
+        flex-direction: column;
+    }
+    .chat-sidebar {
+        width: 100%;
+        height: 28vh;
+        border-right: none;
+        border-bottom: 1px solid var(--border-subtle);
+    }
+    .chat-main {
+        width: 100%;
+        flex: 1;
+        min-width: 0;
+    }
+    .downloads-page-header {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .download-path-selector {
+        width: 100%;
+    }
+    .download-path-selector input {
+        flex: 1;
+    }
+    .chat-message {
+        max-width: 95%;
+    }
+}
