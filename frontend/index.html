@@ -8,22 +8,7 @@
     <!-- Use Outfit and Inter for a modern, minimal typography mix -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="styles.css?v=3">
-    <script type="importmap">
-    {
-        "imports": {
-            "/markdown.js": "/markdown.js?v=3",
-            "/modules/state.js": "/modules/state.js?v=3",
-            "/modules/ui.js": "/modules/ui.js?v=3",
-            "/modules/discover.js": "/modules/discover.js?v=3",
-            "/modules/downloads.js": "/modules/downloads.js?v=3",
-            "/modules/chat/conversations.js": "/modules/chat/conversations.js?v=3",
-            "/modules/chat/hardware-panel.js": "/modules/chat/hardware-panel.js?v=3",
-            "/modules/chat/settings.js": "/modules/chat/settings.js?v=3",
-            "/modules/chat/streaming.js": "/modules/chat/streaming.js?v=3"
-        }
-    }
-    </script>
+    <link rel="stylesheet" href="styles.css">
     <!-- Feather Icons for clean minimal iconography -->
     <script src="https://unpkg.com/feather-icons"></script>
 </head>
@@ -31,7 +16,7 @@
     <div class="app-wrapper">
         <!-- App Navigation -->
         <nav class="app-nav">
-            <div class="nav-brand animated-hive" style="height: 70px; display: flex; align-items: center; justify-content: center;">
+            <div class="nav-brand animated-hive">
                 <svg width="41" height="41" viewBox="-4 -6 48 48" xmlns="http://www.w3.org/2000/svg">
                     <path class="hex hex-1" d="M20,4 L27,8 L27,16 L20,20 L13,16 L13,8 Z" />
                     <path class="hex hex-2" d="M13,16 L20,20 L20,28 L13,32 L6,28 L6,20 Z" />
@@ -108,15 +93,15 @@
 
             <!-- VIEW 2: Downloads -->
             <div id="view-downloads" class="workspace-view hidden">
-                <div class="downloads-page-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                <div class="downloads-page-header">
                     <h1>Local Models & Downloads</h1>
-                    <div class="download-path-selector" style="display: flex; align-items: center; gap: 0.5rem; background: var(--bg-surface); padding: 0.5rem; border-radius: var(--radius-md); border: 1px solid var(--border-subtle);">
-                        <span style="font-size: 0.85rem; color: var(--text-secondary);">Save Path:</span>
-                        <input type="text" id="downloadPathInput" style="background: var(--bg-base); border: 1px solid var(--border-strong); color: var(--text-primary); padding: 0.4rem 0.6rem; border-radius: var(--radius-sm); font-size: 0.85rem; width: 250px;" placeholder="C:\Models" autocomplete="off">
-                        <button id="btnBrowsePath" class="action-btn" title="Browse" style="background: var(--bg-base); border: 1px solid var(--border-strong); padding: 0.4rem; border-radius: var(--radius-sm); cursor: pointer; color: var(--text-primary);">
+                    <div class="download-path-selector">
+                        <span class="download-path-label">Save Path:</span>
+                        <input type="text" id="downloadPathInput" class="download-path-input" placeholder="C:\Models" autocomplete="off">
+                        <button id="btnBrowsePath" class="action-btn download-browse-btn" title="Browse">
                             <i data-feather="folder"></i>
                         </button>
-                        <button id="btnSavePath" class="action-btn" title="Save Path" style="background: var(--accent); border: none; padding: 0.4rem 0.8rem; border-radius: var(--radius-sm); cursor: pointer; color: white; font-weight: 500; font-size: 0.85rem;">
+                        <button id="btnSavePath" class="action-btn download-save-btn" title="Save Path">
                             Save
                         </button>
                     </div>
@@ -178,7 +163,7 @@
                                       autocomplete="off"
                                       disabled></textarea>
                             <div class="chat-input-actions">
-                                <span class="chat-shortcut-hint">Ctrl + Enter</span>
+                                <span class="chat-shortcut-hint">Enter to send</span>
                                 <button id="chatSendBtn" title="Send message" class="chat-send-btn" disabled>
                                     <i data-feather="send"></i>
                                 </button>
@@ -264,12 +249,6 @@
     <!-- Toast Notification -->
     <div id="chatToast" class="chat-toast"></div>
 
-    <!-- Loading Overlay -->
-    <div id="chatLoadingOverlay" class="chat-loading-overlay">
-        <div class="spinner"></div>
-        <div class="chat-loading-text">Loading model…</div>
-    </div>
-
     <!-- SSE GPU Rebuild Modal -->
     <div id="gpuRebuildModal" class="gpu-modal-overlay">
         <div class="gpu-modal">
@@ -307,6 +286,6 @@
         </div>
     </div>
 
-    <script type="module" src="app.js?v=3"></script>
+    <script type="module" src="app.js"></script>
 </body>
 </html>

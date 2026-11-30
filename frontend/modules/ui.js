@@ -42,6 +42,18 @@ export function showToast(message, type = 'info') {
     }, type === 'error' ? 7000 : 3500);
 }
 
+export function gpuBackendLabel(backend) {
+    const labels = {
+        cuda: 'CUDA',
+        metal: 'Metal',
+        sycl: 'SYCL',
+        rocm: 'ROCm',
+        vulkan: 'Vulkan',
+        none: 'CPU',
+    };
+    return labels[backend] || (backend || 'CPU').toUpperCase();
+}
+
 export function formatNumber(num) {
     if (num === undefined || num === null) return '0';
     if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;

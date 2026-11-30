@@ -141,4 +141,8 @@ export function bindConversationEvents() {
     $('chatSearchInput')?.addEventListener('input', (e) => {
         renderConversationList(e.target.value);
     });
+    window.addEventListener('hive:conversations-changed', () => loadConversations());
+    window.addEventListener('hive:conversation-reload', (e) => {
+        if (e.detail?.convId) selectConversation(e.detail.convId);
+    });
 }

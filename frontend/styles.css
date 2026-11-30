@@ -465,6 +465,11 @@ h1, h2 {
 .downloads-page-header {
     padding: 3rem 4rem 1rem 4rem;
     border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
 }
 
 .downloads-page-header h1 {
@@ -473,8 +478,47 @@ h1, h2 {
     margin-bottom: 0.5rem;
 }
 
-.downloads-page-header p {
+.download-path-selector {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    background: var(--bg-surface);
+    padding: 0.5rem;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+}
+
+.download-path-label {
+    font-size: 0.85rem;
     color: var(--text-secondary);
+}
+
+.download-path-input {
+    background: var(--bg-base);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+    padding: 0.4rem 0.6rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.85rem;
+    width: 250px;
+}
+
+.download-browse-btn {
+    background: var(--bg-base);
+    border: 1px solid var(--border-strong);
+    padding: 0.4rem;
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+}
+
+.download-save-btn {
+    background: var(--accent);
+    border: none;
+    padding: 0.4rem 0.8rem;
+    border-radius: var(--radius-sm);
+    color: white;
+    font-weight: 500;
+    font-size: 0.85rem;
 }
 
 .downloads-page-content {
@@ -1605,12 +1649,7 @@ h1, h2 {
     white-space: nowrap;
 }
 
-.chat-rebuild-btn:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: rgba(245, 158, 11, 0.05);
-}
-
+.chat-rebuild-btn:hover,
 .chat-redetect-btn:hover {
     border-color: var(--accent);
     color: var(--accent);
@@ -1806,32 +1845,6 @@ h3.md-heading { font-size: 1.1rem; }
 .chat-toast.success {
     border-color: var(--success);
     color: var(--success);
-}
-
-/* ── Loading Overlay ───────────────────────────────────────────── */
-
-.chat-loading-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(5,5,5,0.85);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    flex-direction: column;
-    gap: 1rem;
-    z-index: 500;
-}
-
-.chat-loading-overlay.visible {
-    display: flex;
-}
-
-.chat-loading-text {
-    color: var(--text-secondary);
-    font-size: 0.9rem;
 }
 
 /* ── Discover File Metadata & Fit Badges ──────────────────────── */

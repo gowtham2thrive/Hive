@@ -10,7 +10,6 @@ import {
     bindConversationEvents,
     handleConversationCreated,
     loadConversations,
-    selectConversation,
 } from './modules/chat/conversations.js';
 import {
     addMessageToUI,
@@ -19,7 +18,6 @@ import {
     bindScrollTracking,
     finishStreaming,
     finishStreamingError,
-    injectStreamingDeps,
     resetInactivityWatchdog,
     resetStreamingState,
     showWelcomeScreen,
@@ -37,8 +35,6 @@ import {
     isHardwareLoaded,
     loadHardwareInfo,
 } from './modules/chat/hardware-panel.js';
-
-injectStreamingDeps({ loadConversations, selectConversation });
 
 // ── View Switching ─────────────────────────────────────────────────
 

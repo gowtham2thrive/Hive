@@ -5,7 +5,7 @@
 
 import MarkdownRenderer from '../../markdown.js';
 import { $, state } from '../state.js';
-import { showToast } from '../ui.js';
+import { gpuBackendLabel, showToast } from '../ui.js';
 import { resetStreamingState } from './streaming.js';
 
 const LAST_MODEL_STORAGE_KEY = 'hive_last_model_path';
@@ -29,18 +29,6 @@ function _rememberCustomPath(path) {
     if (!state.chat.customModelPaths.includes(path)) {
         state.chat.customModelPaths.push(path);
     }
-}
-
-function gpuBackendLabel(backend) {
-    const labels = {
-        cuda: 'CUDA',
-        metal: 'Metal',
-        sycl: 'SYCL',
-        rocm: 'ROCm',
-        vulkan: 'Vulkan',
-        none: 'CPU',
-    };
-    return labels[backend] || (backend || 'CPU').toUpperCase();
 }
 
 function updateModelUI(info) {
@@ -203,8 +191,11 @@ async function _loadModelPath(path, { isAutoRestore = false } = {}) {
     _isModelActionPending = true;
     _setModelButtonsDisabled(true);
     if (!isAutoRestore) _setModelError('');
-    const overlay = $('chatLoadingOverlay');
-    overlay?.classList.add('visible');
+    const loadBtn = $('chatLoadModelBtn');
+    const origLoadText = loadBtn?.textContent || 'Load Model';
+    if (loadBtn) loadBtn.textContent = 'Loading…';
+    const badgeText = $('chatModelText');
+    if (badgeText && !state.chat.isModelLoaded) badgeText.textContent = 'Loading model…';
 
     try {
         const res = await fetch('/api/chat/model/load', {
@@ -257,7 +248,7 @@ async function _loadModelPath(path, { isAutoRestore = false } = {}) {
         showToast(errMsg, isAutoRestore ? 'info' : 'error');
         return false;
     } finally {
-        overlay?.classList.remove('visible');
+        if (loadBtn) loadBtn.textContent = origLoadText;
         _isModelActionPending = false;
         _setModelButtonsDisabled(false);
     }

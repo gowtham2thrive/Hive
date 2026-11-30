@@ -166,7 +166,7 @@ function updateDownloadsUI(activeDownloads) {
     if (!downloadsContainer) return;
 
     const compositeKeys = Object.keys(activeDownloads);
-    const prevStatuses = updateDownloadsUI._prevStatuses || (updateDownloadsUI._prevStatuses = {});
+    const prevStatuses = state.downloads.prevStatuses;
 
     if (compositeKeys.length === 0) {
         const hadCompleted = Object.values(prevStatuses).includes('completed');
@@ -297,9 +297,11 @@ function connectProgressWebSocket() {
         } catch {}
     };
     ws.onclose = () => {
-        const delay = Math.min(1000 * Math.pow(2, state.downloads.reconnectAttempts), 10000);
-        state.downloads.reconnectAttempts++;
-        setTimeout(connectProgressWebSocket, delay);
+        if (state.downloads.reconnectAttempts < state.downloads.maxReconnectAttempts) {
+            const delay = Math.min(1000 * Math.pow(2, state.downloads.reconnectAttempts), 10000);
+            state.downloads.reconnectAttempts++;
+            setTimeout(connectProgressWebSocket, delay);
+        }
     };
 }
 
@@ -361,7 +363,7 @@ export function initDownloads() {
             }
             setTimeout(() => {
                 btnSavePath.textContent = 'Save';
-                btnSavePath.style.background = 'var(--accent)';
+                btnSavePath.style.background = '';
                 btnSavePath.disabled = false;
             }, 2000);
         });

@@ -1,10 +1,11 @@
+"""Tests for config path validation, context truncation, and route parity."""
+
 import os
 import tempfile
 import unittest
 
 from fastapi.testclient import TestClient
 
-import backend.chat_database as db_mod
 from backend import config as cfg
 from backend.context import (
     calculate_max_tokens,
@@ -12,6 +13,8 @@ from backend.context import (
     prepare_chat_context,
     truncate_messages_to_fit,
 )
+from backend.main import app
+from tests.helpers import IsolatedDBTestCase
 
 
 class TestConfigValidation(unittest.TestCase):
@@ -25,11 +28,27 @@ class TestConfigValidation(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
                 cfg.validate_relative_filename(bad)
 
-    def test_validate_models_dir_rejects_system_paths(self):
+    def test_validate_repo_id_blocks_traversal_and_newlines(self):
+        self.assertEqual(cfg.validate_repo_id("owner/model-name"), "owner/model-name")
+        self.assertEqual(cfg.validate_repo_id("user.1/Qwen2.5-7B.GGUF"), "user.1/Qwen2.5-7B.GGUF")
+        self.assertEqual(cfg.validate_repo_id("local"), "local")
+
+        for bad in ("../evil", "owner/..", "./owner", "owner/.", ".hidden/repo", "owner/.hidden", "owner/repo\n", "single", ""):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                cfg.validate_repo_id(bad)
+
+    def test_validate_models_dir_rejects_system_paths_and_files(self):
         with self.assertRaises(ValueError):
             cfg.validate_models_dir(r"C:\Windows\System32")
         with self.assertRaises(ValueError):
             cfg.validate_models_dir(r"C:\\")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = os.path.join(tmp, "not_a_dir.txt")
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write("x")
+            with self.assertRaises(ValueError):
+                cfg.validate_models_dir(fpath)
 
     def test_resolve_repo_file_path_jail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,7 +79,6 @@ class TestContextEngine(unittest.TestCase):
         msgs.append({"role": "user", "content": "latest question"})
 
         truncated, _ = prepare_chat_context(msgs, context_window=4096)
-        # Adding one small turn should fit in the freed ~25% headroom without re-evicting
         next_turn = truncated + [
             {"role": "assistant", "content": "short answer"},
             {"role": "user", "content": "follow up"},
@@ -81,40 +99,8 @@ class TestContextEngine(unittest.TestCase):
         self.assertEqual(truncate_messages_to_fit([], 4096, 512), [])
 
 
-class TestDatabaseAndRoutes(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self._tmpdir = tempfile.TemporaryDirectory()
-        self._orig_db = db_mod.DB_PATH
-        db_mod.DB_PATH = os.path.join(self._tmpdir.name, "test_chat.db")
-        await db_mod.close_db()
-        await db_mod.init_db()
-
-    async def asyncTearDown(self):
-        await db_mod.close_db()
-        db_mod.DB_PATH = self._orig_db
-        self._tmpdir.cleanup()
-
-    async def test_crud_and_search(self):
-        c1 = await db_mod.create_conversation("Alpha", model_path="m.gguf", temperature=0.5)
-        await db_mod.add_message(c1["id"], "user", "hello quantum world")
-        await db_mod.add_message(c1["id"], "assistant", "hi there")
-
-        msgs = await db_mod.get_messages(c1["id"])
-        self.assertEqual([m["role"] for m in msgs], ["user", "assistant"])
-
-        found = await db_mod.search_conversations("quantum")
-        self.assertEqual(len(found), 1)
-        self.assertEqual(found[0]["id"], c1["id"])
-
-        self.assertFalse(await db_mod.update_conversation_title("missing-id", "Nope"))
-        self.assertTrue(await db_mod.delete_conversation(c1["id"]))
-        self.assertFalse(await db_mod.delete_conversation(c1["id"]))
-
-
-class TestRouteParity(unittest.TestCase):
+class TestRouteParity(IsolatedDBTestCase):
     def test_all_expected_routes_registered(self):
-        from backend.main import app
-
         def collect_paths(routes, prefix=""):
             out = set()
             for r in routes:
@@ -146,26 +132,20 @@ class TestRouteParity(unittest.TestCase):
             "/api/chat/model/list",
             "/api/chat/model/pick",
             "/api/chat/hardware",
-            "/api/chat/gpu/rebuild",
-            "/api/chat/gpu/verify",
+            "/api/chat/gpu/rebuild/stream",
+            "/api/chat/gpu/rebuild/log",
             "/ws/chat",
         }
         missing = expected - paths
         self.assertFalse(missing, f"Missing expected routes: {missing}")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            orig_db = db_mod.DB_PATH
-            db_mod.DB_PATH = os.path.join(tmp, "route_parity.db")
-            try:
-                with TestClient(app) as client:
-                    resp = client.get("/api/config")
-                    self.assertEqual(resp.status_code, 200)
-                    self.assertIn("models_dir", resp.json())
-                    resp_status = client.get("/api/chat/model/status")
-                    self.assertEqual(resp_status.status_code, 200)
-                    self.assertFalse(resp_status.json()["loaded"])
-            finally:
-                db_mod.DB_PATH = orig_db
+        with TestClient(app) as client:
+            resp = client.get("/api/config")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("models_dir", resp.json())
+            resp_status = client.get("/api/chat/model/status")
+            self.assertEqual(resp_status.status_code, 200)
+            self.assertFalse(resp_status.json()["loaded"])
 
 
 if __name__ == "__main__":

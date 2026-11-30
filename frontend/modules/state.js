@@ -14,6 +14,8 @@ export const state = {
     downloads: {
         ws: null,
         reconnectAttempts: 0,
+        maxReconnectAttempts: 10,
+        prevStatuses: {},
     },
     chat: {
         initialized: false,

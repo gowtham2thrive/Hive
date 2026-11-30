@@ -30,14 +30,6 @@ let userScrolledUp = false;
 
 const INACTIVITY_TIMEOUT_MS = 20000;
 
-let _loadConversations = null;
-let _selectConversation = null;
-
-export function injectStreamingDeps({ loadConversations, selectConversation }) {
-    _loadConversations = loadConversations;
-    _selectConversation = selectConversation;
-}
-
 export function autoResizeInput() {
     const ta = $('chatMessageInput');
     if (!ta) return;
@@ -129,8 +121,10 @@ function startInactivityWatchdog() {
         resetStreamingState();
         if (!wsAlive) {
             showToast('Connection lost — reloading conversation', 'error');
-            if (state.chat.currentConversationId && _selectConversation) {
-                _selectConversation(state.chat.currentConversationId);
+            if (state.chat.currentConversationId) {
+                window.dispatchEvent(new CustomEvent('hive:conversation-reload', {
+                    detail: { convId: state.chat.currentConversationId },
+                }));
             }
         } else {
             showToast('No response from server — try again', 'error');
@@ -380,7 +374,7 @@ export function finishStreaming(convId, fullContent, metrics, { cancelled = fals
     if (convId && !state.chat.currentConversationId) {
         state.chat.currentConversationId = convId;
     }
-    if (_loadConversations) _loadConversations();
+    window.dispatchEvent(new CustomEvent('hive:conversations-changed'));
     scrollToBottom(true);
 }
 

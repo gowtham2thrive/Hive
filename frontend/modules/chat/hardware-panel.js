@@ -4,19 +4,7 @@
 
 import MarkdownRenderer from '../../markdown.js';
 import { $ } from '../state.js';
-import { renderIcons, showToast } from '../ui.js';
-
-function gpuBackendLabel(backend) {
-    const labels = {
-        cuda: 'CUDA',
-        metal: 'Metal',
-        sycl: 'SYCL',
-        rocm: 'ROCm',
-        vulkan: 'Vulkan',
-        none: 'CPU',
-    };
-    return labels[backend] || (backend || 'CPU').toUpperCase();
-}
+import { gpuBackendLabel, renderIcons, showToast } from '../ui.js';
 
 let _hardwareLoaded = false;
 
