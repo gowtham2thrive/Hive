@@ -533,11 +533,32 @@ def detect_vulkan() -> Optional[DetectionResult]:
 # ── Post-Install Verification ─────────────────────────────────────
 
 
-def check_installed_gpu_support() -> dict:
+def check_installed_gpu_support(fresh_subprocess: bool = False) -> dict:
     """
     Check if the currently installed llama-cpp-python supports GPU offload.
-    Uses multiple detection methods for robustness across library versions.
+    When fresh_subprocess=True (or llama_cpp is already loaded in sys.modules after
+    a rebuild), verifies inside a clean child Python process to avoid stale Windows DLLs.
     """
+    if fresh_subprocess and "llama_cpp" in sys.modules:
+        try:
+            script = (
+                "import json; from backend.gpu_detect import check_installed_gpu_support; "
+                "print(json.dumps(check_installed_gpu_support(False)))"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                for line in reversed(proc.stdout.strip().splitlines()):
+                    line_s = line.strip()
+                    if line_s.startswith("{") and line_s.endswith("}"):
+                        return json.loads(line_s)
+        except Exception:
+            pass
+
     result = {
         "installed": False,
         "gpu_offload_supported": False,
@@ -1365,6 +1386,10 @@ def build_vulkan_llama() -> dict:
         print("  [!] Vulkan SDK not found - build may fail")
 
     env["CMAKE_ARGS"] = "-DGGML_VULKAN=on"
+    # Fix Windows git submodule long-path failures during pip source builds
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.longpaths"
+    env["GIT_CONFIG_VALUE_0"] = "true"
 
     if vcvars:
         # MSVC path: use vcvarsall.bat
@@ -1415,11 +1440,12 @@ def build_vulkan_llama() -> dict:
             )
 
         if proc.returncode == 0:
+            write_build_log("Vulkan build", proc)
             print("  [OK] llama-cpp-python built with Vulkan support!")
             result["success"] = True
 
-            # Verify GPU offload works
-            gpu_check = check_installed_gpu_support()
+            # Verify GPU offload in a fresh child process so stale loaded DLLs don't lie
+            gpu_check = check_installed_gpu_support(fresh_subprocess=True)
             result["gpu_offload"] = gpu_check.get("gpu_offload_supported", False)
 
             if result["gpu_offload"]:
@@ -1428,6 +1454,7 @@ def build_vulkan_llama() -> dict:
                 print("  [!] Build succeeded but GPU offload not detected.")
                 print("      This may still work - try loading a model.")
         else:
+            write_build_log("Vulkan build (failed)", proc)
             # Extract meaningful error
             stderr = proc.stderr or ""
             stdout = proc.stdout or ""

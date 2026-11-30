@@ -27,11 +27,19 @@ if not defined PY (
     exit /b 1
 )
 
-:: Verify it's Python 3
+:: Verify it's Python 3 and 64-bit (required for llama-cpp-python)
 for /f "tokens=*" %%v in ('!PY! -c "import sys; print(sys.version_info.major)" 2^>nul') do set "PYVER=%%v"
 if not "!PYVER!"=="3" (
     echo   [ERROR] Python 3 required but found Python !PYVER!
     echo   Download Python 3 from https://python.org
+    echo.
+    pause
+    exit /b 1
+)
+
+!PY! -c "import struct; exit(0 if struct.calcsize('P')*8==64 else 1)" >nul 2>&1
+if !errorlevel! neq 0 (
+    echo   [ERROR] 32-bit Python detected. GPU acceleration and llama-cpp-python require 64-bit Python.
     echo.
     pause
     exit /b 1
@@ -74,10 +82,25 @@ if !errorlevel! neq 0 (
 if !errorlevel! equ 0 (
     :: llama_cpp exists — check if marker file exists
     if exist ".gpu_backend" (
-        :: Both exist — use cached backend, skip re-detection
-        for /f "tokens=1,2 delims==" %%a in ('findstr "type=" ".gpu_backend" 2^>nul') do (
-            echo   [OK] GPU backend: %%b ^(cached^)
+        set "MARKER_TYPE="
+        set "MARKER_OFFLOAD="
+        for /f "tokens=1,2 delims==" %%a in ('findstr "type=" ".gpu_backend" 2^>nul') do set "MARKER_TYPE=%%b"
+        for /f "tokens=1,2 delims==" %%a in ('findstr "gpu_offload=" ".gpu_backend" 2^>nul') do set "MARKER_OFFLOAD=%%b"
+        if /i "!MARKER_OFFLOAD!"=="False" (
+            if /i not "!MARKER_TYPE!"=="cpu" (
+                echo   [*] Re-verifying GPU offload status in .gpu_backend...
+                %VPYTHON% backend\gpu_detect.py --check >nul 2>&1
+                if !errorlevel! equ 0 (
+                    echo [backend]> ".gpu_backend"
+                    echo type=!MARKER_TYPE!>> ".gpu_backend"
+                    echo gpu_offload=True>> ".gpu_backend"
+                    set "MARKER_OFFLOAD=True"
+                ) else (
+                    echo   [WARN] .gpu_backend shows !MARKER_TYPE! with gpu_offload=False ^(delete .gpu_backend to rebuild^)
+                )
+            )
         )
+        echo   [OK] GPU backend: !MARKER_TYPE! ^(cached, offload=!MARKER_OFFLOAD!^)
         goto :start_app
     )
     :: llama_cpp installed but no marker — could be a manual install
@@ -272,6 +295,12 @@ echo type=!GPU_BACKEND!>> ".gpu_backend"
 if not exist "models" mkdir models
 
 :: ── Step 5: Start server ─────────────────────────────────────────
+for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8080 " ^| findstr "LISTENING"') do (
+    echo   [!] Port 8080 in use by PID %%a. Stopping previous process...
+    taskkill /F /PID %%a >nul 2>&1
+    ping -n 2 127.0.0.1 >nul
+)
+
 echo   [3/3] Starting Hive server...
 echo.
 echo   ----------------------------------------
