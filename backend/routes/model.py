@@ -21,17 +21,17 @@ class LoadModelRequest(BaseModel):
 @router.post("/api/chat/model/load")
 async def load_model(req: LoadModelRequest):
     """Load a GGUF model from disk."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
     try:
         info = await asyncio.to_thread(
-            chat_model_manager.load_model,
+            model_manager.load_model,
             model_path=req.path,
         )
         return {
             "status": "ok",
             "message": f"Model loaded: {info.filename}",
-            "model": chat_model_manager.get_status(),
+            "model": model_manager.get_status(),
         }
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -44,18 +44,18 @@ async def load_model(req: LoadModelRequest):
 @router.post("/api/chat/model/unload")
 async def unload_model():
     """Unload the current model and free memory."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
-    await asyncio.to_thread(chat_model_manager.unload_model)
+    await asyncio.to_thread(model_manager.unload_model)
     return {"status": "ok", "message": "Model unloaded."}
 
 
 @router.get("/api/chat/model/status")
 async def model_status():
     """Get current model load status."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
-    return chat_model_manager.get_status()
+    return model_manager.get_status()
 
 
 @router.get("/api/chat/model/list")

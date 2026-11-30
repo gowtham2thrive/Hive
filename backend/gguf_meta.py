@@ -55,29 +55,9 @@ def _read_u64(f) -> int:
 
 def _read_string(f) -> str:
     length = _read_u64(f)
+    if length > 64 * 1024 * 1024:
+        raise ValueError(f"Unreasonable GGUF string length: {length}")
     return f.read(length).decode("utf-8", errors="replace")
-
-
-def _skip_string(f) -> None:
-    length = _read_u64(f)
-    f.seek(length, os.SEEK_CUR)
-
-
-def _skip_typed_value(f, value_type: int) -> None:
-    if value_type == 8:
-        _skip_string(f)
-        return
-    if value_type == 9:
-        elem_type = _read_u32(f)
-        count = _read_u64(f)
-        _skip_array_elements(f, elem_type, count)
-        return
-
-    type_info = _GGUF_TYPES.get(value_type)
-    if type_info is None:
-        raise ValueError(f"Unknown GGUF value type: {value_type}")
-    _, _, size = type_info
-    f.seek(size, os.SEEK_CUR)
 
 
 def _skip_array_elements(f, elem_type: int, count: int) -> None:

@@ -1,10 +1,9 @@
 """
 routes/gpu_setup.py — Non-blocking SSE GPU build pipeline + verification endpoints.
 
-Fixes over Reference & Hive v1:
-  - Sets GIT_CONFIG_COUNT / core.longpaths=true so Windows git submodule checkouts succeed.
-  - Verifies compiled GPU offload inside a fresh child Python process (never stale in-memory DLLs).
-  - Writes accurate .gpu_backend marker and reports restart_required honestly when old DLLs are loaded.
+Sets GIT_CONFIG_COUNT / core.longpaths=true for Windows git submodule checkouts,
+verifies compiled GPU offload inside a fresh child Python process (never stale
+in-memory DLLs), and writes the .gpu_backend marker accurately.
 """
 
 import asyncio
@@ -13,14 +12,16 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
-from backend.config import BUILD_LOG_PATH, GPU_MARKER_PATH, PROJECT_ROOT, logger
+from backend.config import BUILD_LOG_PATH, GPU_MARKER_PATH, logger
 
 router = APIRouter(tags=["gpu"])
 
+_gpu_setup_lock = threading.Lock()
 _gpu_setup_state: dict = {
     "running": False,
     "completed": False,
@@ -122,25 +123,9 @@ async def gpu_rebuild_log():
 @router.post("/api/chat/gpu/rebuild/stream")
 async def rebuild_gpu_backend_stream():
     """Stream real-time SSE progress while rebuilding llama-cpp-python (SYCL -> Vulkan)."""
-    if _gpu_setup_state["running"]:
-        raise HTTPException(status_code=409, detail="GPU build already in progress")
-
-    def sse_event(step: str, progress: int, detail: str, status: str = "running", **extra) -> str:
-        payload = {"step": step, "progress": progress, "detail": detail, "status": status, **extra}
-        return f"data: {json.dumps(payload)}\n\n"
-
-    async def stream():
-        from backend.chat_model_manager import chat_model_manager
-        from backend.gpu_detect import (
-            check_installed_gpu_support,
-            download_mingw,
-            find_vcvars,
-            get_vulkan_sdk_dir,
-            setup_vulkan_sdk,
-            write_build_log,
-        )
-
-        was_loaded_in_proc = "llama_cpp" in sys.modules
+    with _gpu_setup_lock:
+        if _gpu_setup_state["running"]:
+            raise HTTPException(status_code=409, detail="GPU build already in progress")
         _gpu_setup_state.update({
             "running": True,
             "completed": False,
@@ -149,14 +134,51 @@ async def rebuild_gpu_backend_stream():
             "gpu_offload": False,
         })
 
+    def sse_event(step: str, progress: int, detail: str, status: str = "running", **extra) -> str:
+        payload = {"step": step, "progress": progress, "detail": detail, "status": status, **extra}
+        return f"data: {json.dumps(payload)}\n\n"
+
+    async def stream():
+        from backend.model_manager import model_manager
+        from backend.gpu_detect import (
+            check_installed_gpu_support,
+            download_mingw,
+            find_vcvars,
+            get_mingw_bin,
+            get_vulkan_sdk_dir,
+            setup_vulkan_sdk,
+            write_build_log,
+        )
+
+        was_loaded_in_proc = "llama_cpp" in sys.modules
+
         try:
             yield sse_event("prerequisites", 5, "Checking system build prerequisites...")
+
+            scripts_dir = os.path.join(os.path.dirname(sys.executable), "Scripts")
+            has_cmake = shutil.which("cmake") is not None or os.path.isfile(
+                os.path.join(scripts_dir, "cmake.exe")
+            )
+            if not has_cmake:
+                yield sse_event("prerequisites", 8, "Installing CMake build tool...")
+                cmake_proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, "-m", "pip", "install", "cmake", "--quiet"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if cmake_proc.returncode != 0:
+                    err = (cmake_proc.stderr or cmake_proc.stdout or "CMake install failed")[:200]
+                    _gpu_setup_state["error"] = err
+                    yield sse_event("prerequisites", 0, f"Failed to install CMake: {err}", status="error")
+                    return
 
             setvars_bat = _find_setvars_bat()
             has_oneapi = setvars_bat is not None
             yield sse_event(
                 "prerequisites",
-                10,
+                12,
                 "Intel oneAPI found" if has_oneapi else "Intel oneAPI not installed (using Vulkan path)",
             )
 
@@ -164,19 +186,19 @@ async def rebuild_gpu_backend_stream():
             has_msvc = vcvars is not None
             yield sse_event(
                 "prerequisites",
-                15,
+                16,
                 "MSVC Build Tools found" if has_msvc else "MSVC not found — checking GCC / MinGW",
             )
 
-            local_mingw = os.path.join(PROJECT_ROOT, ".build_tools", "mingw64", "bin")
-            has_mingw = os.path.isfile(os.path.join(local_mingw, "g++.exe"))
+            local_mingw = get_mingw_bin()
+            has_mingw = local_mingw is not None
             has_system_gcc = shutil.which("g++") is not None
 
             if not has_msvc and not has_mingw and not has_system_gcc:
-                yield sse_event("prerequisites", 20, "Downloading portable MinGW C++ compiler...")
+                yield sse_event("prerequisites", 22, "Downloading portable MinGW C++ compiler...")
                 mingw_bin = await asyncio.to_thread(download_mingw)
                 if not mingw_bin:
-                    _gpu_setup_state.update({"running": False, "error": "No C++ compiler available"})
+                    _gpu_setup_state["error"] = "No C++ compiler available"
                     yield sse_event(
                         "prerequisites", 0,
                         "Failed to obtain C++ compiler. Install Visual Studio Build Tools or MinGW-w64.",
@@ -190,9 +212,12 @@ async def rebuild_gpu_backend_stream():
             chosen_backend = "vulkan"
             build_success = False
 
-            # Phase 2a: SYCL build (if oneAPI + MSVC present)
+            # SYCL build (if oneAPI + MSVC present)
             if can_try_sycl:
                 yield sse_event("build", 32, "Building with Intel SYCL (this may take 5–15 minutes)...")
+                sycl_env = _apply_longpaths_env(os.environ.copy())
+                if os.path.isdir(scripts_dir) and scripts_dir not in sycl_env.get("PATH", ""):
+                    sycl_env["PATH"] = scripts_dir + os.pathsep + sycl_env.get("PATH", "")
                 build_cmd = (
                     f'call "{setvars_bat}" --force > nul 2>&1 && '
                     f'call "{vcvars}" x64 > nul 2>&1 && '
@@ -202,12 +227,12 @@ async def rebuild_gpu_backend_stream():
                 try:
                     proc = await asyncio.to_thread(
                         subprocess.run,
-                        f"cmd /c {build_cmd}",
+                        build_cmd,
                         capture_output=True,
                         text=True,
                         timeout=1200,
                         shell=True,
-                        env=_apply_longpaths_env(os.environ.copy()),
+                        env=sycl_env,
                     )
                     write_build_log("SYCL build (SSE)", proc)
                     if proc.returncode == 0:
@@ -220,27 +245,30 @@ async def rebuild_gpu_backend_stream():
                 except subprocess.TimeoutExpired:
                     yield sse_event("build", 42, "SYCL build timed out — falling back to Vulkan...")
 
-            # Phase 2b: Vulkan build
+            # Vulkan build
             if not build_success:
                 yield sse_event("build", 48, "Setting up portable Vulkan SDK...")
                 vulkan_sdk = get_vulkan_sdk_dir() or await asyncio.to_thread(setup_vulkan_sdk)
                 if not vulkan_sdk:
-                    _gpu_setup_state.update({"running": False, "error": "Vulkan SDK setup failed"})
+                    _gpu_setup_state["error"] = "Vulkan SDK setup failed"
                     yield sse_event("build", 0, "Vulkan SDK setup failed. Check build_log.txt.", status="error")
                     return
 
                 env = _apply_longpaths_env(os.environ.copy())
                 env["CMAKE_ARGS"] = "-DGGML_VULKAN=on"
                 env["VULKAN_SDK"] = vulkan_sdk
+                if os.path.isdir(scripts_dir) and scripts_dir not in env.get("PATH", ""):
+                    env["PATH"] = scripts_dir + os.pathsep + env.get("PATH", "")
                 sdk_bin = os.path.join(vulkan_sdk, "Bin")
                 if os.path.isdir(sdk_bin):
                     env["PATH"] = sdk_bin + os.pathsep + env.get("PATH", "")
 
                 if not has_msvc:
-                    if has_mingw and local_mingw not in env.get("PATH", ""):
+                    if has_mingw and local_mingw and local_mingw not in env.get("PATH", ""):
                         env["PATH"] = local_mingw + os.pathsep + env.get("PATH", "")
-                    env["CMAKE_GENERATOR"] = "MinGW Makefiles"
-                    env["FORCE_CMAKE"] = "1"
+                    if sys.platform == "win32":
+                        env["CMAKE_GENERATOR"] = "MinGW Makefiles"
+                        env["FORCE_CMAKE"] = "1"
 
                 has_git = shutil.which("git") is not None
                 targets = (
@@ -262,7 +290,7 @@ async def rebuild_gpu_backend_stream():
                             )
                             proc = await asyncio.to_thread(
                                 subprocess.run,
-                                f"cmd /c {vk_cmd}",
+                                vk_cmd,
                                 capture_output=True,
                                 text=True,
                                 timeout=1500,
@@ -288,25 +316,24 @@ async def rebuild_gpu_backend_stream():
                         err = _extract_build_errors(proc)
                         logger.warning("Vulkan build (%s) failed: %s", label, err)
                         if idx == len(targets) - 1:
-                            _gpu_setup_state.update({"running": False, "error": err})
+                            _gpu_setup_state["error"] = err
                             yield sse_event("build", 0, f"Build failed:\n{err}", status="error")
                             return
                         yield sse_event("build", 68, f"{label} failed, retrying with PyPI source...")
                     except subprocess.TimeoutExpired:
                         if idx == len(targets) - 1:
-                            _gpu_setup_state.update({"running": False, "error": "Build timed out"})
+                            _gpu_setup_state["error"] = "Build timed out"
                             yield sse_event("build", 0, "Build timed out.", status="error")
                             return
 
-            # Phase 3: Fresh-subprocess verification
+            # Fresh-subprocess verification
             yield sse_event("verify", 92, "Verifying GPU offload in isolated subprocess...")
             gpu_check = await asyncio.to_thread(check_installed_gpu_support, True)
             has_offload = bool(gpu_check.get("gpu_offload_supported", False))
             _update_gpu_marker(chosen_backend, has_offload)
-            chat_model_manager._hardware_timestamp = 0.0
+            model_manager._hardware_timestamp = 0.0
 
             _gpu_setup_state.update({
-                "running": False,
                 "completed": True,
                 "error": None,
                 "restart_required": was_loaded_in_proc,
@@ -329,8 +356,11 @@ async def rebuild_gpu_backend_stream():
 
         except Exception as exc:
             logger.exception("SSE GPU rebuild failed unexpectedly")
-            _gpu_setup_state.update({"running": False, "error": str(exc)})
+            _gpu_setup_state["error"] = str(exc)
             yield sse_event("error", 0, f"Unexpected error: {exc}", status="error")
+        finally:
+            with _gpu_setup_lock:
+                _gpu_setup_state["running"] = False
 
     return StreamingResponse(
         stream(),
@@ -346,8 +376,13 @@ async def rebuild_gpu_backend_stream():
 @router.post("/api/chat/gpu/rebuild")
 async def rebuild_gpu_backend():
     """Blocking compatibility endpoint (fresh-subprocess verified, no broken DLL reload)."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
     from backend.gpu_detect import build_vulkan_llama, check_build_tools, install_build_tools
+
+    with _gpu_setup_lock:
+        if _gpu_setup_state["running"]:
+            raise HTTPException(status_code=409, detail="GPU build already in progress")
+        _gpu_setup_state["running"] = True
 
     was_loaded_in_proc = "llama_cpp" in sys.modules
     try:
@@ -363,8 +398,11 @@ async def rebuild_gpu_backend():
         result = await asyncio.to_thread(build_vulkan_llama)
         if result.get("success"):
             _update_gpu_marker("vulkan", result.get("gpu_offload", False))
-            chat_model_manager._hardware_timestamp = 0.0
+            model_manager._hardware_timestamp = 0.0
             result["restart_required"] = was_loaded_in_proc
         return result
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"GPU rebuild failed: {exc}") from exc
+    finally:
+        with _gpu_setup_lock:
+            _gpu_setup_state["running"] = False

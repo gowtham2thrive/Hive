@@ -126,11 +126,11 @@ echo   [*] Detecting GPU hardware...
 set "GPU_BACKEND=cpu"
 set "GPU_CUDA_VER="
 
-:: B6: Only parse single-word JSON values (recommended_backend, cuda_version).
+:: Only parse single-word JSON values (recommended_backend, cuda_version).
 :: GPU name has spaces which break batch tokenization, and is only cosmetic.
 for /f "tokens=1,2 delims=:, " %%a in ('%VPYTHON% backend\gpu_detect.py --json 2^>nul') do (
-    if "%%~a"==""recommended_backend"" set "GPU_BACKEND=%%~b"
-    if "%%~a"==""cuda_version"" set "GPU_CUDA_VER=%%~b"
+    if "%%~a"=="recommended_backend" set "GPU_BACKEND=%%~b"
+    if "%%~a"=="cuda_version" set "GPU_CUDA_VER=%%~b"
 )
 
 :: Display what was detected
@@ -199,6 +199,9 @@ if "!GPU_BACKEND!"=="sycl" (
 
     :: NOTE: Do NOT add MinGW for SYCL builds.
     :: icx/icpx require MSVC's linker — MinGW is incompatible.
+    set "GIT_CONFIG_COUNT=1"
+    set "GIT_CONFIG_KEY_0=core.longpaths"
+    set "GIT_CONFIG_VALUE_0=true"
     set "CMAKE_ARGS=-DGGML_SYCL=on -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx"
     %VPYTHON% -m pip install llama-cpp-python --upgrade --force-reinstall --no-cache-dir --quiet 2>nul
     set "PIP_RC=!errorlevel!"
@@ -215,6 +218,9 @@ if "!GPU_BACKEND!"=="sycl" (
 if "!GPU_BACKEND!"=="rocm" (
     echo   [*] Installing llama-cpp-python with ROCm support ^(source build^)...
     echo   [*] This may take several minutes...
+    set "GIT_CONFIG_COUNT=1"
+    set "GIT_CONFIG_KEY_0=core.longpaths"
+    set "GIT_CONFIG_VALUE_0=true"
     set "CMAKE_ARGS=-DGGML_HIPBLAS=on"
     %VPYTHON% -m pip install llama-cpp-python --upgrade --force-reinstall --no-cache-dir --quiet 2>nul
     set "PIP_RC=!errorlevel!"
@@ -236,6 +242,7 @@ goto :install_cpu
 
 :try_vulkan
 :: Check if build tools are available, install if needed
+set "PATH=%CD%\venv\Scripts;!PATH!"
 where cmake >nul 2>&1
 if !errorlevel! neq 0 (
     echo.
@@ -285,9 +292,15 @@ if "!GPU_BACKEND!"=="cpu" (
 )
 
 :write_marker
-:: Write marker file for subsequent fast starts
+:: Verify GPU offload and write marker file for subsequent fast starts
+set "GPU_OFFLOAD=False"
+if /i not "!GPU_BACKEND!"=="cpu" (
+    %VPYTHON% backend\gpu_detect.py --check >nul 2>&1
+    if !errorlevel! equ 0 set "GPU_OFFLOAD=True"
+)
 echo [backend]> ".gpu_backend"
 echo type=!GPU_BACKEND!>> ".gpu_backend"
+echo gpu_offload=!GPU_OFFLOAD!>> ".gpu_backend"
 
 :: ── Step 4: Ensure models folder ─────────────────────────────────
 

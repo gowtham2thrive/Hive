@@ -5,17 +5,33 @@ Uses a shared connection pool with tuned WAL PRAGMAs and safe migrations.
 
 import asyncio
 import uuid
+import weakref
 from datetime import datetime, timezone
 from typing import Optional
 
 import aiosqlite
 
-from backend.config import DB_PATH, logger
+from backend import config as _config
+from backend.config import logger
+
+# Keep DB_PATH alias for compatibility with tests that patch db_mod.DB_PATH
+DB_PATH = _config.DB_PATH
 
 # ── Connection Pool ────────────────────────────────────────────────
 
-_pool_lock = asyncio.Lock()
+_loop_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = weakref.WeakKeyDictionary()
 _connection: Optional[aiosqlite.Connection] = None
+_connection_loop: Optional[asyncio.AbstractEventLoop] = None
+_connection_path: Optional[str] = None
+
+
+def _get_locks() -> tuple[asyncio.Lock, asyncio.Lock]:
+    loop = asyncio.get_running_loop()
+    locks = _loop_locks.get(loop)
+    if locks is None:
+        locks = {"pool": asyncio.Lock(), "write": asyncio.Lock()}
+        _loop_locks[loop] = locks
+    return locks["pool"], locks["write"]
 
 
 async def _configure_connection(conn: aiosqlite.Connection) -> None:
@@ -30,74 +46,99 @@ async def _configure_connection(conn: aiosqlite.Connection) -> None:
 
 async def get_db() -> aiosqlite.Connection:
     """Get the shared database connection, creating or recovering it if needed."""
-    global _connection
-    async with _pool_lock:
+    global _connection, _connection_loop, _connection_path
+    loop = asyncio.get_running_loop()
+    pool_lock, _ = _get_locks()
+    async with pool_lock:
         if _connection is not None:
-            try:
-                await _connection.execute("SELECT 1")
-                return _connection
-            except Exception:
+            same_loop = _connection_loop is loop and not loop.is_closed()
+            same_path = _connection_path == DB_PATH
+            if same_loop and same_path:
+                try:
+                    await _connection.execute("SELECT 1")
+                    return _connection
+                except Exception:
+                    try:
+                        await _connection.close()
+                    except Exception:
+                        pass
+                    _connection = None
+            elif same_loop:
                 try:
                     await _connection.close()
                 except Exception:
                     pass
                 _connection = None
+            else:
+                _connection = None
 
         _connection = await aiosqlite.connect(DB_PATH)
+        _connection_loop = loop
+        _connection_path = DB_PATH
         await _configure_connection(_connection)
         return _connection
 
 
 async def close_db() -> None:
     """Close the shared database connection. Call on shutdown."""
-    global _connection
-    async with _pool_lock:
+    global _connection, _connection_loop, _connection_path
+    loop = asyncio.get_running_loop()
+    pool_lock, _ = _get_locks()
+    async with pool_lock:
         if _connection is not None:
-            try:
-                await _connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except Exception:
-                pass
-            await _connection.close()
+            if _connection_loop is loop and not loop.is_closed():
+                try:
+                    await _connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                except Exception:
+                    pass
+                try:
+                    await _connection.close()
+                except Exception:
+                    pass
             _connection = None
+            _connection_loop = None
+            _connection_path = None
 
 
 async def init_db() -> None:
     """Initialize database tables and run idempotent column migrations."""
-    db = await get_db()
-    await db.executescript("""
-        CREATE TABLE IF NOT EXISTS conversations (
-            id TEXT PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT 'New Chat',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            model_path TEXT NOT NULL DEFAULT '',
-            temperature REAL DEFAULT NULL
-        );
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        await db.executescript("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'New Chat',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                model_path TEXT NOT NULL DEFAULT '',
+                temperature REAL DEFAULT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY,
-            conversation_id TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-        );
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
 
-        CREATE INDEX IF NOT EXISTS idx_messages_conversation
-        ON messages(conversation_id, created_at);
-    """)
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation
+            ON messages(conversation_id, created_at);
+        """)
 
-    # Idempotent migrations for existing databases created prior to v2
-    cursor = await db.execute("PRAGMA table_info(conversations)")
-    cols = {row["name"] for row in await cursor.fetchall()}
-    if "model_path" not in cols:
-        await db.execute("ALTER TABLE conversations ADD COLUMN model_path TEXT NOT NULL DEFAULT ''")
-        logger.info("Migrated conversations table: added model_path")
-    if "temperature" not in cols:
-        await db.execute("ALTER TABLE conversations ADD COLUMN temperature REAL DEFAULT NULL")
-        logger.info("Migrated conversations table: added temperature")
+        # Idempotent migrations for existing databases created prior to v2
+        cursor = await db.execute("PRAGMA table_info(conversations)")
+        cols = {row["name"] for row in await cursor.fetchall()}
+        if "model_path" not in cols:
+            await db.execute("ALTER TABLE conversations ADD COLUMN model_path TEXT NOT NULL DEFAULT ''")
+            logger.info("Migrated conversations table: added model_path")
+        if "temperature" not in cols:
+            await db.execute("ALTER TABLE conversations ADD COLUMN temperature REAL DEFAULT NULL")
+            logger.info("Migrated conversations table: added temperature")
 
-    await db.commit()
+        await db.commit()
 
 
 # ── Conversation CRUD ──────────────────────────────────────────────
@@ -109,17 +150,19 @@ async def create_conversation(
     temperature: Optional[float] = None,
 ) -> dict:
     """Create a new conversation and return it."""
-    db = await get_db()
-    conv_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc).isoformat()
-    await db.execute(
-        """
-        INSERT INTO conversations (id, title, created_at, updated_at, model_path, temperature)
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        (conv_id, title, now, now, model_path or "", temperature),
-    )
-    await db.commit()
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        conv_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        await db.execute(
+            """
+            INSERT INTO conversations (id, title, created_at, updated_at, model_path, temperature)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (conv_id, title, now, now, model_path or "", temperature),
+        )
+        await db.commit()
     return {
         "id": conv_id,
         "title": title,
@@ -158,14 +201,16 @@ async def get_conversation(conv_id: str) -> Optional[dict]:
 
 async def update_conversation_title(conv_id: str, title: str) -> bool:
     """Update a conversation's title. Returns True if conversation existed."""
-    db = await get_db()
-    now = datetime.now(timezone.utc).isoformat()
-    cursor = await db.execute(
-        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-        (title, now, conv_id),
-    )
-    await db.commit()
-    return cursor.rowcount > 0
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        now = datetime.now(timezone.utc).isoformat()
+        cursor = await db.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+            (title, now, conv_id),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
 
 
 async def update_conversation_settings(
@@ -174,7 +219,6 @@ async def update_conversation_settings(
     temperature: Optional[float] = None,
 ) -> bool:
     """Update optional per-conversation model_path and temperature."""
-    db = await get_db()
     updates = []
     params: list = []
     if model_path is not None:
@@ -190,20 +234,25 @@ async def update_conversation_settings(
     params.append(datetime.now(timezone.utc).isoformat())
     params.append(conv_id)
 
-    cursor = await db.execute(
-        f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?",
-        tuple(params),
-    )
-    await db.commit()
-    return cursor.rowcount > 0
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        cursor = await db.execute(
+            f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?",
+            tuple(params),
+        )
+        await db.commit()
+        return cursor.rowcount > 0
 
 
 async def delete_conversation(conv_id: str) -> bool:
     """Delete a conversation and all its messages (CASCADE). Returns True if deleted."""
-    db = await get_db()
-    cursor = await db.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
-    await db.commit()
-    return cursor.rowcount > 0
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        cursor = await db.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+        await db.commit()
+        return cursor.rowcount > 0
 
 
 async def search_conversations(query: str) -> list[dict]:
@@ -234,17 +283,19 @@ async def search_conversations(query: str) -> list[dict]:
 
 async def add_message(conv_id: str, role: str, content: str) -> dict:
     """Add a message to a conversation."""
-    db = await get_db()
-    msg_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc).isoformat()
-    await db.execute(
-        "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
-        (msg_id, conv_id, role, content, now),
-    )
-    await db.execute(
-        "UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conv_id)
-    )
-    await db.commit()
+    _, write_lock = _get_locks()
+    async with write_lock:
+        db = await get_db()
+        msg_id = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        await db.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+            (msg_id, conv_id, role, content, now),
+        )
+        await db.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conv_id)
+        )
+        await db.commit()
     return {
         "id": msg_id,
         "conversation_id": conv_id,

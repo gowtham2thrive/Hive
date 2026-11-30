@@ -82,11 +82,9 @@ async def choose_directory():
 @router.get("/api/chat/hardware")
 async def get_hardware_info(force: bool = False):
     """Return full hardware profile: CPU, RAM, GPU, VRAM, backend status."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
     try:
-        if force:
-            chat_model_manager._hardware_timestamp = 0.0
-        return await asyncio.to_thread(chat_model_manager.get_hardware_info)
+        return await asyncio.to_thread(model_manager.get_hardware_info, force=force)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Hardware detection failed: {exc}") from exc

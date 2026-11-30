@@ -19,6 +19,7 @@ from backend.config import (
     DOWNLOAD_PROGRESS_THROTTLE_SEC,
     MAX_CONCURRENT_DOWNLOADS,
     logger,
+    parse_local_relpath,
     resolve_repo_file_path,
     scan_local_models,
 )
@@ -59,11 +60,10 @@ def _notify_listeners(force: bool = False) -> None:
     """Wake subscribed WebSocket consumers safely from worker threads."""
     global _last_notify_ts
     now = time.monotonic()
-    if not force and (now - _last_notify_ts) < DOWNLOAD_PROGRESS_THROTTLE_SEC:
-        return
-    _last_notify_ts = now
-
     with _listeners_lock:
+        if not force and (now - _last_notify_ts) < DOWNLOAD_PROGRESS_THROTTLE_SEC:
+            return
+        _last_notify_ts = now
         listeners = list(_progress_listeners)
 
     for loop, event in listeners:
@@ -80,6 +80,90 @@ def _parse_total_from_416(content_range: Optional[str]) -> int:
         if tail.isdigit():
             return int(tail)
     return 0
+
+
+def _safe_int(val: Optional[str], default: int = 0) -> int:
+    try:
+        return int(val) if val is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_active_status(status: str) -> bool:
+    return status in (
+        "queued",
+        "starting",
+        "downloading",
+        "pausing...",
+        "canceling...",
+    ) or status.startswith("reconnecting")
+
+
+def _cleanup_temp(temp_path: str) -> None:
+    if os.path.exists(temp_path):
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+
+
+def _check_control_flags(composite_key: str, temp_path: str) -> Optional[str]:
+    """Check cancel/pause flags under lock, updating state if triggered."""
+    cleanup = False
+    outcome = None
+    with _lock:
+        if composite_key in cancel_requests:
+            cancel_requests.discard(composite_key)
+            active_downloads[composite_key].update({
+                "status": "canceled",
+                "speed_bps": 0,
+                "eta_sec": None,
+            })
+            cleanup = True
+            outcome = "canceled"
+        elif composite_key in pause_requests:
+            pause_requests.discard(composite_key)
+            active_downloads[composite_key].update({
+                "status": "paused",
+                "speed_bps": 0,
+                "eta_sec": None,
+            })
+            outcome = "paused"
+    if cleanup:
+        _cleanup_temp(temp_path)
+    if outcome:
+        _notify_listeners(force=True)
+    return outcome
+
+
+def reserve_download(repo_id: str, filename: str, models_dir: str) -> bool:
+    """Atomically reserve a download slot in active_downloads before spawning a thread."""
+    composite_key = f"{repo_id}/{filename}"
+    file_path = resolve_repo_file_path(models_dir, repo_id, filename)
+    temp_path = file_path + ".downloading"
+
+    with _lock:
+        cur = active_downloads.get(composite_key)
+        if cur:
+            st = cur["status"]
+            if _is_active_status(st):
+                return False
+            if st == "completed" and os.path.isfile(file_path):
+                return False
+
+        cancel_requests.discard(composite_key)
+        pause_requests.discard(composite_key)
+        existing_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+        active_downloads[composite_key] = {
+            "total": 0,
+            "completed": existing_size,
+            "status": "queued",
+            "repo_id": repo_id,
+            "speed_bps": 0,
+            "eta_sec": None,
+        }
+    _notify_listeners(force=True)
+    return True
 
 
 def download_model_file(
@@ -110,26 +194,17 @@ def download_model_file(
 
     http = session or _session
 
-    with _download_semaphore:
-        # Check if cancelled or paused while queued
+    acquired = False
+    try:
+        while not acquired:
+            if _check_control_flags(composite_key, temp_path):
+                return None
+            acquired = _download_semaphore.acquire(timeout=0.25)
+
+        if _check_control_flags(composite_key, temp_path):
+            return None
+
         with _lock:
-            if composite_key in cancel_requests:
-                cancel_requests.discard(composite_key)
-                active_downloads[composite_key]["status"] = "canceled"
-                if os.path.exists(temp_path):
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-                _notify_listeners(force=True)
-                return None
-
-            if composite_key in pause_requests:
-                pause_requests.discard(composite_key)
-                active_downloads[composite_key]["status"] = "paused"
-                _notify_listeners(force=True)
-                return None
-
             active_downloads[composite_key]["status"] = "starting"
         _notify_listeners(force=True)
 
@@ -138,6 +213,9 @@ def download_model_file(
         ema_speed = 0.0
 
         while True:
+            if _check_control_flags(composite_key, temp_path):
+                return None
+
             response = None
             try:
                 resume_byte_pos = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
@@ -157,9 +235,7 @@ def download_model_file(
                     response.close()
                     response = None
                     if remote_total > 0 and resume_byte_pos == remote_total:
-                        if os.path.exists(file_path):
-                            os.remove(file_path)
-                        os.rename(temp_path, file_path)
+                        os.replace(temp_path, file_path)
                         with _lock:
                             active_downloads[composite_key].update({
                                 "total": remote_total,
@@ -172,10 +248,7 @@ def download_model_file(
                         return file_path
 
                     # Partial file is larger/corrupt; restart cleanly
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
+                    _cleanup_temp(temp_path)
                     resume_byte_pos = 0
                     response = http.get(url, stream=True, allow_redirects=True, timeout=(10, 30))
 
@@ -184,13 +257,15 @@ def download_model_file(
 
                 if response.status_code == 206:
                     content_range = response.headers.get("content-range")
-                    if content_range and "/" in content_range:
-                        total_size = int(content_range.split("/")[1])
+                    tail = content_range.split("/")[-1].strip() if content_range and "/" in content_range else ""
+                    if tail.isdigit():
+                        total_size = int(tail)
                     else:
-                        total_size = int(response.headers.get("content-length", 0)) + resume_byte_pos
+                        cl = _safe_int(response.headers.get("content-length"))
+                        total_size = (cl + resume_byte_pos) if cl > 0 else 0
                     mode = "ab"
                 else:
-                    total_size = int(response.headers.get("content-length", 0))
+                    total_size = _safe_int(response.headers.get("content-length"))
                     resume_byte_pos = 0
                     mode = "wb"
 
@@ -261,11 +336,7 @@ def download_model_file(
                                 active_downloads[composite_key]["completed"] = resume_byte_pos
 
                 if cancelled:
-                    if os.path.exists(temp_path):
-                        try:
-                            os.remove(temp_path)
-                        except OSError:
-                            pass
+                    _cleanup_temp(temp_path)
                     _notify_listeners(force=True)
                     return None
 
@@ -273,9 +344,12 @@ def download_model_file(
                     _notify_listeners(force=True)
                     return None
 
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                os.rename(temp_path, file_path)
+                if total_size > 0 and resume_byte_pos < total_size:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"Incomplete download ({resume_byte_pos}/{total_size} bytes)"
+                    )
+
+                os.replace(temp_path, file_path)
 
                 final_size = total_size or os.path.getsize(file_path)
                 with _lock:
@@ -294,6 +368,8 @@ def download_model_file(
                 requests.exceptions.ChunkedEncodingError,
                 requests.exceptions.Timeout,
             ) as exc:
+                if _check_control_flags(composite_key, temp_path):
+                    return None
                 retries += 1
                 if retries <= _MAX_TRANSIENT_RETRIES:
                     wait_sec = min(8.0, float(2 ** (retries - 1)))
@@ -308,7 +384,12 @@ def download_model_file(
                             "eta_sec": None,
                         })
                     _notify_listeners(force=True)
-                    time.sleep(wait_sec)
+                    slices = max(1, round(wait_sec / 0.25))
+                    slice_sec = wait_sec / slices
+                    for _ in range(slices):
+                        if _check_control_flags(composite_key, temp_path):
+                            return None
+                        time.sleep(slice_sec)
                     continue
 
                 with _lock:
@@ -318,6 +399,7 @@ def download_model_file(
                         "eta_sec": None,
                     })
                     cancel_requests.discard(composite_key)
+                    pause_requests.discard(composite_key)
                 _notify_listeners(force=True)
                 raise
 
@@ -329,12 +411,16 @@ def download_model_file(
                         "eta_sec": None,
                     })
                     cancel_requests.discard(composite_key)
+                    pause_requests.discard(composite_key)
                 _notify_listeners(force=True)
                 raise
 
             finally:
                 if response is not None:
                     response.close()
+    finally:
+        if acquired:
+            _download_semaphore.release()
 
 
 def cancel_download(repo_id: str, filename: str, models_dir: str) -> None:
@@ -342,8 +428,9 @@ def cancel_download(repo_id: str, filename: str, models_dir: str) -> None:
     temp_to_delete = None
     with _lock:
         entry = active_downloads.get(composite_key)
-        if entry and entry["status"] in ("queued", "starting", "downloading", "paused") or (
-            entry and entry["status"].startswith("reconnecting")
+        if entry and (
+            entry["status"] in ("queued", "starting", "downloading", "paused", "pausing...")
+            or entry["status"].startswith("reconnecting")
         ):
             if entry["status"] == "paused":
                 entry["status"] = "canceled"
@@ -352,13 +439,11 @@ def cancel_download(repo_id: str, filename: str, models_dir: str) -> None:
                 file_path = resolve_repo_file_path(models_dir, repo_id, filename)
                 temp_to_delete = file_path + ".downloading"
             else:
+                pause_requests.discard(composite_key)
                 cancel_requests.add(composite_key)
                 entry["status"] = "canceling..."
-    if temp_to_delete and os.path.exists(temp_to_delete):
-        try:
-            os.remove(temp_to_delete)
-        except OSError:
-            pass
+    if temp_to_delete:
+        _cleanup_temp(temp_to_delete)
     _notify_listeners(force=True)
 
 
@@ -405,7 +490,7 @@ def sync_local_files(models_dir: str) -> None:
         for item in local_models:
             composite_key = item["composite_key"]
             cur = active_downloads.get(composite_key)
-            if cur is None or cur["status"] not in ("downloading", "starting", "queued", "pausing...", "canceling..."):
+            if cur is None or not _is_active_status(cur["status"]):
                 active_downloads[composite_key] = {
                     "total": item["size_bytes"],
                     "completed": item["size_bytes"],
@@ -422,18 +507,7 @@ def sync_local_files(models_dir: str) -> None:
             if not rel.endswith(".downloading"):
                 continue
             rel_gguf = rel[: -len(".downloading")]
-            parts = rel_gguf.split("/")
-            if len(parts) >= 3:
-                repo_id = "/".join(parts[:2])
-                rel_name = "/".join(parts[2:])
-            elif len(parts) == 2:
-                repo_id = parts[0]
-                rel_name = parts[1]
-            else:
-                repo_id = "local"
-                rel_name = parts[0]
-
-            composite_key = f"{repo_id}/{rel_name}"
+            repo_id, _, composite_key = parse_local_relpath(rel_gguf)
             cur = active_downloads.get(composite_key)
             if cur is None:
                 try:
@@ -456,7 +530,7 @@ def delete_local_file(repo_id: str, filename: str, models_dir: str) -> None:
     composite_key = f"{repo_id}/{filename}"
     with _lock:
         cur = active_downloads.get(composite_key)
-        if cur and cur["status"] in ("downloading", "starting", "queued"):
+        if cur and _is_active_status(cur["status"]):
             raise RuntimeError(f"Cannot delete '{filename}' while it is being downloaded. Cancel it first.")
 
     file_path = resolve_repo_file_path(models_dir, repo_id, filename)
@@ -464,14 +538,9 @@ def delete_local_file(repo_id: str, filename: str, models_dir: str) -> None:
         if os.path.exists(file_path):
             os.remove(file_path)
     except OSError as exc:
-        raise RuntimeError(f"Failed to delete '{filename}': {exc}") from exc
+        raise OSError(f"Failed to delete '{filename}': {exc}") from exc
 
-    temp_path = file_path + ".downloading"
-    if os.path.exists(temp_path):
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
+    _cleanup_temp(file_path + ".downloading")
 
     with _lock:
         active_downloads.pop(composite_key, None)

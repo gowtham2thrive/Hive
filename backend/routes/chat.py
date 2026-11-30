@@ -44,6 +44,13 @@ class RenameConversationRequest(BaseModel):
     title: str
 
 
+def _format_title(text: str) -> str:
+    cleaned = " ".join((text or "").split())
+    if not cleaned:
+        return "New Chat"
+    return cleaned[:60] + ("..." if len(cleaned) > 60 else "")
+
+
 @router.get("/api/chat/conversations")
 async def api_list_conversations(q: Optional[str] = None):
     """List conversations (or filter by search query)."""
@@ -55,7 +62,8 @@ async def api_list_conversations(q: Optional[str] = None):
 @router.post("/api/chat/conversations")
 async def api_create_conversation(req: CreateConversationRequest):
     """Create a new conversation."""
-    return await create_conversation(req.title)
+    title = (req.title or "").strip() or "New Chat"
+    return await create_conversation(title)
 
 
 @router.get("/api/chat/conversations/{conv_id}")
@@ -71,7 +79,10 @@ async def api_get_conversation(conv_id: str):
 @router.put("/api/chat/conversations/{conv_id}")
 async def api_rename_conversation(conv_id: str, req: RenameConversationRequest):
     """Rename a conversation."""
-    updated = await update_conversation_title(conv_id, req.title)
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Conversation title cannot be empty.")
+    updated = await update_conversation_title(conv_id, title)
     if not updated:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return {"status": "ok"}
@@ -92,7 +103,7 @@ async def api_delete_conversation(conv_id: str):
 @router.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket):
     """WebSocket endpoint for streaming chat with micro-batching and live cancel."""
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
     await websocket.accept()
     pending_messages: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -108,44 +119,64 @@ async def websocket_chat(websocket: WebSocket):
 
             if data is None:
                 raw = await websocket.receive_text()
-                data = json.loads(raw)
+                try:
+                    data = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    await websocket.send_json({"type": "error", "message": "Invalid JSON message."})
+                    continue
+
+            if not isinstance(data, dict):
+                await websocket.send_json({"type": "error", "message": "Invalid request payload."})
+                continue
 
             if data.get("type") == "cancel":
-                chat_model_manager.cancel_generation()
+                model_manager.cancel_generation()
                 await websocket.send_json({"type": "cancelled"})
                 continue
 
             conv_id = data.get("conversation_id")
-            user_message = (data.get("message") or "").strip()
-            temperature = float(data.get("temperature", DEFAULT_TEMPERATURE))
+            raw_message = data.get("message")
+            user_message = raw_message.strip() if isinstance(raw_message, str) else ""
+
+            raw_temp = data.get("temperature", DEFAULT_TEMPERATURE)
+            try:
+                temperature = float(DEFAULT_TEMPERATURE if raw_temp is None else raw_temp)
+            except (TypeError, ValueError):
+                temperature = DEFAULT_TEMPERATURE
+            if temperature != temperature:  # NaN guard
+                temperature = DEFAULT_TEMPERATURE
+            else:
+                temperature = max(0.0, min(2.0, temperature))
 
             if not user_message:
                 await websocket.send_json({"type": "error", "message": "Empty message."})
                 continue
 
-            if not chat_model_manager.is_loaded:
+            if not model_manager.is_loaded:
                 await websocket.send_json({
                     "type": "error",
                     "message": "No model loaded. Load a model first from Chat settings.",
                 })
                 continue
 
-            status = chat_model_manager.get_status()
+            status = model_manager.get_status()
             active_model_path = status.get("path", "")
 
             if not conv_id:
                 conv = await create_conversation(
-                    user_message[:50],
+                    _format_title(user_message),
                     model_path=active_model_path,
                     temperature=temperature,
                 )
                 conv_id = conv["id"]
+                should_auto_title = False
                 await websocket.send_json({"type": "conversation_created", "conversation": conv})
             else:
                 existing = await get_conversation(conv_id)
                 if not existing:
                     await websocket.send_json({"type": "error", "message": "Conversation not found."})
                     continue
+                should_auto_title = existing.get("title") == "New Chat"
                 await update_conversation_settings(
                     conv_id, model_path=active_model_path, temperature=temperature
                 )
@@ -161,8 +192,8 @@ async def websocket_chat(websocket: WebSocket):
             if not chat_messages or chat_messages[0].get("role") != "system":
                 chat_messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
 
-            n_ctx = chat_model_manager.context_size
-            tokenize_fn = getattr(chat_model_manager, "count_tokens", None)
+            n_ctx = model_manager.context_size
+            tokenize_fn = getattr(model_manager, "count_tokens", None)
             chat_messages, max_tokens = await asyncio.to_thread(
                 prepare_chat_context, chat_messages, n_ctx, tokenize_fn
             )
@@ -176,19 +207,22 @@ async def websocket_chat(websocket: WebSocket):
                             raw_msg = await asyncio.wait_for(websocket.receive_text(), timeout=0.5)
                         except asyncio.TimeoutError:
                             continue
-                        msg = json.loads(raw_msg)
+                        try:
+                            msg = json.loads(raw_msg)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
                         if msg.get("type") == "cancel":
-                            chat_model_manager.cancel_generation()
+                            model_manager.cancel_generation()
                             cancel_event.set()
-                            try:
-                                await websocket.send_json({"type": "cancelled"})
-                            except Exception:
-                                pass
                         else:
                             await pending_messages.put(msg)
                 except WebSocketDisconnect:
+                    model_manager.cancel_generation()
                     cancel_event.set()
                 except Exception:
+                    model_manager.cancel_generation()
                     cancel_event.set()
 
             listener_task = asyncio.create_task(_listen_for_cancel())
@@ -212,23 +246,48 @@ async def websocket_chat(websocket: WebSocket):
             full_response = ""
             generation_cancelled = False
             token_buffer = ""
-            last_flush = time.monotonic()
+            last_flush = 0.0
             first_token_time: Optional[float] = None
+            cancel_wait_task = asyncio.create_task(cancel_event.wait())
 
             try:
                 async with aclosing(
-                    chat_model_manager.agenerate_stream(
+                    model_manager.agenerate_stream(
                         messages=chat_messages,
                         max_tokens=max_tokens,
                         temperature=temperature,
                     )
                 ) as token_stream:
-                    async for token_chunk in token_stream:
+                    while True:
                         if cancel_event.is_set():
                             generation_cancelled = True
                             break
 
-                        if token_chunk == chat_model_manager.THINKING_SENTINEL:
+                        next_task = asyncio.create_task(token_stream.__anext__())
+                        done, _ = await asyncio.wait(
+                            {next_task, cancel_wait_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+
+                        if cancel_wait_task in done and next_task not in done:
+                            next_task.cancel()
+                            try:
+                                await next_task
+                            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                pass
+                            generation_cancelled = True
+                            break
+
+                        try:
+                            token_chunk = next_task.result()
+                        except StopAsyncIteration:
+                            break
+
+                        if cancel_event.is_set():
+                            generation_cancelled = True
+                            break
+
+                        if token_chunk == model_manager.THINKING_SENTINEL:
                             try:
                                 await websocket.send_json({"type": "status", "message": "Thinking..."})
                             except Exception:
@@ -248,7 +307,7 @@ async def websocket_chat(websocket: WebSocket):
                                 token_buffer = ""
                                 last_flush = now
                             except Exception:
-                                chat_model_manager.cancel_generation()
+                                model_manager.cancel_generation()
                                 generation_cancelled = True
                                 break
 
@@ -256,19 +315,27 @@ async def websocket_chat(websocket: WebSocket):
                     try:
                         await websocket.send_json({"type": "token", "content": token_buffer})
                     except Exception:
-                        chat_model_manager.cancel_generation()
+                        model_manager.cancel_generation()
                         generation_cancelled = True
 
                 if full_response:
                     await add_message(conv_id, "assistant", full_response)
 
-                if len(db_messages) <= 1:
-                    title = user_message[:60] + ("..." if len(user_message) > 60 else "")
-                    await update_conversation_title(conv_id, title)
+                if should_auto_title and len(db_messages) <= 1:
+                    await update_conversation_title(conv_id, _format_title(user_message))
 
-                if not generation_cancelled:
+                if generation_cancelled:
+                    try:
+                        await websocket.send_json({
+                            "type": "cancelled",
+                            "conversation_id": conv_id,
+                            "full_content": full_response,
+                        })
+                    except Exception:
+                        pass
+                else:
                     metrics = {}
-                    last_stats = getattr(chat_model_manager, "last_generation_stats", None)
+                    last_stats = getattr(model_manager, "last_generation_stats", None)
                     if callable(last_stats):
                         metrics = last_stats() or {}
                     elif first_token_time is not None:
@@ -284,7 +351,7 @@ async def websocket_chat(websocket: WebSocket):
 
             except Exception as exc:
                 logger.exception("Inference error in WebSocket chat")
-                chat_model_manager.cancel_generation()
+                model_manager.cancel_generation()
                 if full_response:
                     try:
                         await add_message(conv_id, "assistant", full_response)
@@ -296,16 +363,17 @@ async def websocket_chat(websocket: WebSocket):
                     pass
             finally:
                 cancel_event.set()
+                cancel_wait_task.cancel()
                 listener_task.cancel()
                 heartbeat_task.cancel()
-                for task in (listener_task, heartbeat_task):
+                for task in (cancel_wait_task, listener_task, heartbeat_task):
                     try:
                         await task
                     except (asyncio.CancelledError, Exception):
                         pass
 
     except WebSocketDisconnect:
-        chat_model_manager.cancel_generation()
+        model_manager.cancel_generation()
         while not pending_messages.empty():
             try:
                 pending_messages.get_nowait()
@@ -313,7 +381,7 @@ async def websocket_chat(websocket: WebSocket):
                 break
     except Exception as exc:
         logger.exception("WebSocket chat connection error")
-        chat_model_manager.cancel_generation()
+        model_manager.cancel_generation()
         try:
             await websocket.send_json({"type": "error", "message": f"Connection error: {exc}"})
         except Exception:

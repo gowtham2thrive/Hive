@@ -533,7 +533,7 @@ def verify_gpu_support() -> dict:
     """Delegate GPU binary verification to gpu_detect.check_installed_gpu_support."""
     from backend.gpu_detect import check_installed_gpu_support
 
-    return check_installed_gpu_support()
+    return check_installed_gpu_support(fresh_subprocess=True)
 
 
 # ── Full Hardware Detection ────────────────────────────────────────

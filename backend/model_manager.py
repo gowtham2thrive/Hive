@@ -82,10 +82,14 @@ class ChatModelManager:
     def __init__(self):
         if self._initialized:
             return
+        import threading
+
         self._model: Optional["Llama"] = None
         self._info = ModelInfo()
         self._hardware = HardwareProfile()
         self._hardware_timestamp: float = 0.0
+        self._load_lock = threading.RLock()
+        self._hardware_lock = threading.RLock()
         self._engine = InferenceEngine()
         self._arch_info: dict = {}
         self._initialized = True
@@ -225,24 +229,44 @@ class ChatModelManager:
 
     def load_model(self, model_path: str) -> ModelInfo:
         """Load a GGUF model with GGML-accurate device mapping and KV-quantized auto-tuning."""
+        with self._load_lock:
+            return self._load_model_unlocked(model_path)
+
+    def _load_model_unlocked(self, model_path: str) -> ModelInfo:
+        import copy
         from llama_cpp import Llama, llama_cpp as lc
 
+        model_path = (model_path or "").strip()
+        if not model_path:
+            raise ValueError("Model path is required.")
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"Model file not found: {model_path}")
         if not model_path.lower().endswith(".gguf"):
             raise ValueError("Only .gguf model files are supported.")
 
-        self.unload_model()
         arch_info = get_model_architecture(model_path)
+        arch_name = (arch_info.get("arch") or "").lower()
+        if arch_name in ("clip", "mllama_vision") or (
+            "mmproj" in os.path.basename(model_path).lower()
+            and arch_info.get("block_count", 0) == 0
+        ):
+            raise ValueError(
+                f"'{os.path.basename(model_path)}' is a vision projector (mmproj/clip), not a standalone chat model. "
+                "Select the main LLM .gguf file instead."
+            )
+
+        self.unload_model()
         self._arch_info = arch_info
 
-        if (
-            time.time() - self._hardware_timestamp >= self._HARDWARE_TTL_SEC
-            or self._hardware.cpu_physical_cores <= 0
-        ):
-            self._hardware = self.detect_hardware()
-            self._hardware_timestamp = time.time()
-        profile = self._hardware
+        with self._hardware_lock:
+            if (
+                time.time() - self._hardware_timestamp >= self._HARDWARE_TTL_SEC
+                or self._hardware.cpu_physical_cores <= 0
+            ):
+                self._hardware = self.detect_hardware()
+                self._hardware_timestamp = time.time()
+            # Copy so per-model GPU exclusions/split tuning never mutate cached hardware state
+            profile = copy.deepcopy(self._hardware)
 
         file_size_mb = os.path.getsize(model_path) / (1024 * 1024)
 
@@ -348,11 +372,13 @@ class ChatModelManager:
                 {"n_gpu_layers": max(1, int(base_layers * 0.40)), "n_ctx": min(reduced_ctx, 4096), "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": "40% GPU safe f16"},
                 {"n_gpu_layers": 0, "n_ctx": n_ctx, "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": f"CPU only, ctx={n_ctx}"},
                 {"n_gpu_layers": 0, "n_ctx": 4096, "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": "CPU safe ctx=4096"},
+                {"n_gpu_layers": 0, "n_ctx": 2048, "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": "CPU safe ctx=2048"},
             ]
         else:
             attempts = [
                 {"n_gpu_layers": 0, "n_ctx": n_ctx, "flash_attn": False, "kv_dtype": "f16", "use_mlock": opt_mlock, "label": f"CPU, ctx={n_ctx}"},
                 {"n_gpu_layers": 0, "n_ctx": 4096, "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": "CPU safe ctx=4096"},
+                {"n_gpu_layers": 0, "n_ctx": 2048, "flash_attn": False, "kv_dtype": "f16", "use_mlock": False, "label": "CPU safe ctx=2048"},
             ]
 
         use_multi_split = len(profile.usable_gpus) > 1 and bool(profile.tensor_split)
@@ -406,11 +432,16 @@ class ChatModelManager:
                 break
             except Exception as exc:
                 logger.warning("Load attempt '%s' failed: %s", attempt["label"], exc)
+                self._unload_model_unlocked()
                 if i == len(attempts) - 1:
                     raise
 
         load_duration = time.time() - start_time
-        actual_n_ctx = self._model.n_ctx()
+        try:
+            actual_n_ctx = self._model.n_ctx()
+        except Exception:
+            self._unload_model_unlocked()
+            raise
 
         self._info = ModelInfo(
             path=model_path,
@@ -428,36 +459,51 @@ class ChatModelManager:
             n_ubatch=opt_ubatch,
             flash_attn=chosen_attempt["flash_attn"],
             kv_dtype=chosen_attempt["kv_dtype"],
-            swa_full=False if has_swa else True,
+            swa_full=False,
             use_mmap=opt_mmap,
             use_mlock=chosen_attempt["use_mlock"],
             main_gpu=profile.gpu_index,
-            split_mode=split_mode_name,
+            split_mode="none" if chosen_attempt["n_gpu_layers"] == 0 else split_mode_name,
         )
         logger.info("Loaded %s in %.2fs (%s)", self._info.filename, load_duration, chosen_attempt["label"])
         return self._info
 
-    def unload_model(self) -> None:
-        """Stop inference cleanly, wait for thread exit, and free VRAM/RAM."""
+    def _unload_model_unlocked(self) -> None:
         self._engine.cancel_generation()
         self._engine.wait_until_idle(timeout=5.0)
-        if self._model is not None:
-            del self._model
+        try:
+            if self._model is not None:
+                close_fn = getattr(self._model, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+                del self._model
+        finally:
             self._model = None
+            self._arch_info = {}
+            self._info = ModelInfo()
             gc.collect()
-        self._arch_info = {}
-        self._info = ModelInfo()
+
+    def unload_model(self) -> None:
+        """Stop inference cleanly, wait for thread exit, and free VRAM/RAM."""
+        with self._load_lock:
+            self._unload_model_unlocked()
 
     def count_tokens(self, text: str) -> int:
         """Exact token count via loaded model tokenizer (safe fallback if unloaded)."""
-        model = self._model
-        if model is None or not text:
-            return max(1, len(text) // 3)
-        try:
-            tokens = model.tokenize(text.encode("utf-8"), add_bos=False)
-            return max(1, len(tokens))
-        except Exception:
-            return max(1, len(text) // 3)
+        if not text:
+            return 1
+        with self._load_lock:
+            model = self._model
+            if model is None:
+                return max(1, len(text) // 3)
+            try:
+                tokens = model.tokenize(text.encode("utf-8"), add_bos=False)
+                return max(1, len(tokens))
+            except Exception:
+                return max(1, len(text) // 3)
 
     def cancel_generation(self) -> None:
         self._engine.cancel_generation()
@@ -479,9 +525,12 @@ class ChatModelManager:
         temperature: float = DEFAULT_TEMPERATURE,
         top_p: float = DEFAULT_TOP_P,
     ):
+        model = self._model
+        if model is None:
+            raise RuntimeError("No model loaded. Load a model first.")
         eff_p, eff_k = self._effective_sampling(top_p, DEFAULT_TOP_K)
         return self._engine.generate_stream(
-            model=self._model,
+            model=model,
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -497,9 +546,12 @@ class ChatModelManager:
         temperature: float = DEFAULT_TEMPERATURE,
         top_p: float = DEFAULT_TOP_P,
     ):
+        model = self._model
+        if model is None:
+            raise RuntimeError("No model loaded. Load a model first.")
         eff_p, eff_k = self._effective_sampling(top_p, DEFAULT_TOP_K)
         async for token in self._engine.agenerate_stream(
-            model=self._model,
+            model=model,
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -510,62 +562,65 @@ class ChatModelManager:
             yield token
 
     def get_status(self) -> dict:
+        info = self._info
         return {
-            "loaded": self._info.loaded,
-            "filename": self._info.filename,
-            "path": self._info.path,
-            "size_mb": self._info.size_mb,
-            "arch": self._info.arch,
-            "n_ctx": self._info.n_ctx,
-            "n_gpu_layers": self._info.n_gpu_layers,
-            "gpu_backend": self._info.gpu_backend,
-            "load_time_sec": self._info.load_time_sec,
-            "n_threads": self._info.n_threads,
-            "n_threads_batch": self._info.n_threads_batch,
-            "n_batch": self._info.n_batch,
-            "n_ubatch": self._info.n_ubatch,
-            "flash_attn": self._info.flash_attn,
-            "kv_dtype": self._info.kv_dtype,
-            "use_mmap": self._info.use_mmap,
-            "use_mlock": self._info.use_mlock,
-            "main_gpu": self._info.main_gpu,
-            "split_mode": self._info.split_mode,
+            "loaded": bool(self._model is not None and info.loaded),
+            "filename": info.filename,
+            "path": info.path,
+            "size_mb": info.size_mb,
+            "arch": info.arch,
+            "n_ctx": info.n_ctx,
+            "n_gpu_layers": info.n_gpu_layers,
+            "gpu_backend": info.gpu_backend,
+            "load_time_sec": info.load_time_sec,
+            "n_threads": info.n_threads,
+            "n_threads_batch": info.n_threads_batch,
+            "n_batch": info.n_batch,
+            "n_ubatch": info.n_ubatch,
+            "flash_attn": info.flash_attn,
+            "kv_dtype": info.kv_dtype,
+            "use_mmap": info.use_mmap,
+            "use_mlock": info.use_mlock,
+            "main_gpu": info.main_gpu,
+            "split_mode": info.split_mode,
         }
 
-    def get_hardware_info(self) -> dict:
-        if (
-            time.time() - self._hardware_timestamp > self._HARDWARE_TTL_SEC
-            or self._hardware.cpu_physical_cores <= 0
-        ):
-            self._hardware = self.detect_hardware()
-            self._hardware_timestamp = time.time()
+    def get_hardware_info(self, force: bool = False) -> dict:
+        with self._hardware_lock:
+            if (
+                force
+                or time.time() - self._hardware_timestamp >= self._HARDWARE_TTL_SEC
+                or self._hardware.cpu_physical_cores <= 0
+            ):
+                self._hardware = self.detect_hardware()
+                self._hardware_timestamp = time.time()
 
-        p = self._hardware
-        return {
-            "cpu_physical_cores": p.cpu_physical_cores,
-            "cpu_total_cores": p.cpu_total_cores,
-            "recommended_threads": p.recommended_threads,
-            "recommended_threads_batch": p.recommended_threads_batch,
-            "ram_total_mb": p.ram_total_mb,
-            "ram_available_mb": p.ram_available_mb,
-            "gpu_backend": p.gpu_backend,
-            "gpu_name": p.gpu_name,
-            "gpu_index": p.gpu_index,
-            "vram_total_mb": p.vram_total_mb,
-            "vram_free_mb": p.vram_free_mb,
-            "multi_gpu": p.multi_gpu,
-            "multi_gpu_mode": p.multi_gpu_mode,
-            "all_gpus": p.all_gpus,
-            "usable_gpu_count": len(p.usable_gpus),
-            "cuda_driver_version": p.cuda_driver_version,
-            "backend_mismatch": p.backend_mismatch,
-            "backend_mismatch_msg": p.backend_mismatch_msg,
-            "flash_attn_supported": p.flash_attn_supported,
-        }
+            p = self._hardware
+            return {
+                "cpu_physical_cores": p.cpu_physical_cores,
+                "cpu_total_cores": p.cpu_total_cores,
+                "recommended_threads": p.recommended_threads,
+                "recommended_threads_batch": p.recommended_threads_batch,
+                "ram_total_mb": p.ram_total_mb,
+                "ram_available_mb": p.ram_available_mb,
+                "gpu_backend": p.gpu_backend,
+                "gpu_name": p.gpu_name,
+                "gpu_index": p.gpu_index,
+                "vram_total_mb": p.vram_total_mb,
+                "vram_free_mb": p.vram_free_mb,
+                "multi_gpu": p.multi_gpu,
+                "multi_gpu_mode": p.multi_gpu_mode,
+                "all_gpus": list(p.all_gpus),
+                "usable_gpu_count": len(p.usable_gpus),
+                "cuda_driver_version": p.cuda_driver_version,
+                "backend_mismatch": p.backend_mismatch,
+                "backend_mismatch_msg": p.backend_mismatch_msg,
+                "flash_attn_supported": p.flash_attn_supported,
+            }
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        return bool(self._model is not None and self._info.loaded)
 
     @property
     def context_size(self) -> int:
@@ -573,4 +628,3 @@ class ChatModelManager:
 
 
 model_manager = ChatModelManager()
-chat_model_manager = model_manager

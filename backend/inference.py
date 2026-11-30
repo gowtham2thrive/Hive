@@ -3,7 +3,7 @@ inference.py — Dedicated streaming inference engine with deadlock-free zero-po
 
 Key guarantees:
   1. Single-worker dedicated ThreadPoolExecutor prevents starving FastAPI's asyncio pool.
-  2. _cancel_event.clear() runs strictly inside _inference_lock.
+  2. Per-generation Event isolation ensures cancel_generation() never aborts a subsequent request.
   3. Producer writes to a bounded stdlib queue.Queue(128) and wakes the event loop
      via coalesced loop.call_soon_threadsafe(wake_event.set) — sub-ms token delivery,
      zero 50ms/100ms polling sleeps, zero leaked coroutines.
@@ -43,12 +43,23 @@ class InferenceEngine:
 
     def __init__(self):
         self._inference_lock = Lock()
-        self._cancel_event = Event()
+        self._state_lock = Lock()
+        self._active_cancel: Optional[Event] = None
+        self._wake_targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._last_stats: dict = {}
 
     def cancel_generation(self) -> None:
-        """Signal running inference to stop immediately."""
-        self._cancel_event.set()
+        """Signal running inference to stop immediately and wake any waiting stream."""
+        with self._state_lock:
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            targets = list(self._wake_targets)
+        for loop, wake_event in targets:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(wake_event.set)
+            except RuntimeError:
+                pass
 
     def wait_until_idle(self, timeout: float = 5.0) -> bool:
         """Wait for any in-flight inference to release the lock before unloading model."""
@@ -70,19 +81,34 @@ class InferenceEngine:
         top_p: float = DEFAULT_TOP_P,
         top_k: int = DEFAULT_TOP_K,
         repeat_penalty: float = REPEAT_PENALTY,
+        cancel_event: Optional[Event] = None,
     ) -> Generator[str, None, None]:
-        """Synchronously stream tokens with lock-protected cancel clearing."""
+        """Synchronously stream tokens with per-generation cancel isolation."""
         if model is None:
             raise RuntimeError("No model is loaded. Load a model first.")
 
+        gen_cancel = cancel_event or Event()
+        if cancel_event is None:
+            with self._state_lock:
+                self._active_cancel = gen_cancel
+
         acquired = self._inference_lock.acquire(timeout=self._LOCK_TIMEOUT_SEC)
         if not acquired:
+            if cancel_event is None:
+                with self._state_lock:
+                    if self._active_cancel is gen_cancel:
+                        self._active_cancel = None
             raise RuntimeError(
                 "Inference timeout — previous generation is still running. Try again in a moment."
             )
 
         try:
-            self._cancel_event.clear()
+            if gen_cancel.is_set():
+                return
+
+            with self._state_lock:
+                self._active_cancel = gen_cancel
+
             start_ts = time.perf_counter()
             first_token_ts: Optional[float] = None
             chunk_count = 0
@@ -100,7 +126,7 @@ class InferenceEngine:
             )
 
             for chunk in stream:
-                if self._cancel_event.is_set():
+                if gen_cancel.is_set():
                     break
 
                 delta = chunk.get("choices", [{}])[0].get("delta", {})
@@ -122,6 +148,9 @@ class InferenceEngine:
                     "generation_tps": round(chunk_count / gen_dur, 1),
                 }
         finally:
+            with self._state_lock:
+                if self._active_cancel is gen_cancel:
+                    self._active_cancel = None
             self._inference_lock.release()
 
     async def agenerate_stream(
@@ -140,6 +169,11 @@ class InferenceEngine:
         wake_event = asyncio.Event()
         producer_done = Event()
         consumer_gone = Event()
+        gen_cancel = Event()
+
+        with self._state_lock:
+            self._active_cancel = gen_cancel
+            self._wake_targets.append((loop, wake_event))
 
         def _notify() -> None:
             try:
@@ -149,13 +183,13 @@ class InferenceEngine:
                 pass
 
         def _put_with_cancel(item: str | Exception | None) -> bool:
-            while not consumer_gone.is_set():
+            while not consumer_gone.is_set() and not gen_cancel.is_set():
                 try:
                     q.put(item, timeout=0.25)
                     _notify()
                     return True
                 except _stdlib_queue.Full:
-                    if self._cancel_event.is_set() or consumer_gone.is_set():
+                    if gen_cancel.is_set() or consumer_gone.is_set():
                         return False
             return False
 
@@ -169,8 +203,9 @@ class InferenceEngine:
                     top_p=top_p,
                     top_k=top_k,
                     repeat_penalty=repeat_penalty,
+                    cancel_event=gen_cancel,
                 ):
-                    if self._cancel_event.is_set() or consumer_gone.is_set():
+                    if gen_cancel.is_set() or consumer_gone.is_set():
                         break
                     if not _put_with_cancel(token):
                         break
@@ -190,6 +225,10 @@ class InferenceEngine:
 
         try:
             while True:
+                if gen_cancel.is_set():
+                    consumer_interrupted = False
+                    break
+
                 # Drain any immediately available item first
                 try:
                     item = q.get_nowait()
@@ -208,7 +247,7 @@ class InferenceEngine:
 
                     wake_event.clear()
                     # Re-check immediately after clear() to close missed-wakeup race
-                    if not q.empty() or producer_done.is_set():
+                    if not q.empty() or producer_done.is_set() or gen_cancel.is_set():
                         continue
 
                     try:
@@ -226,7 +265,13 @@ class InferenceEngine:
         finally:
             consumer_gone.set()
             if consumer_interrupted:
-                self._cancel_event.set()
+                gen_cancel.set()
+            with self._state_lock:
+                self._wake_targets[:] = [
+                    pair for pair in self._wake_targets if pair != (loop, wake_event)
+                ]
+                if self._active_cancel is gen_cancel:
+                    self._active_cancel = None
             while not q.empty():
                 try:
                     q.get_nowait()

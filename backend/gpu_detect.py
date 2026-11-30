@@ -104,35 +104,23 @@ def run_cmd(cmd: list[str], timeout: int = 10) -> Optional[subprocess.CompletedP
         return None
 
 
-def _get_local_mingw_bin() -> Optional[str]:
-    """Return path to .build_tools/mingw64/bin if it contains g++."""
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    mingw_bin = os.path.join(project_root, ".build_tools", "mingw64", "bin")
-    if os.path.isfile(os.path.join(mingw_bin, "g++.exe")):
-        return mingw_bin
-    return None
-
-
 def check_build_tools() -> bool:
     """Check if CMake + C++ compiler are available for source builds."""
-    # Check cmake on PATH, in pip Scripts, and in local .build_tools
     has_cmake = shutil.which("cmake") is not None
     if not has_cmake:
         scripts_dir = os.path.join(os.path.dirname(sys.executable), "Scripts")
         if os.path.isfile(os.path.join(scripts_dir, "cmake.exe")):
             has_cmake = True
-    if not has_cmake:
-        mingw_bin = _get_local_mingw_bin()
-        if mingw_bin and os.path.isfile(os.path.join(mingw_bin, "cmake.exe")):
-            has_cmake = True
+    mingw_bin = get_mingw_bin()
+    if not has_cmake and mingw_bin and os.path.isfile(os.path.join(mingw_bin, "cmake.exe")):
+        has_cmake = True
 
-    # Check for any C++ compiler (system or local MinGW)
     has_compiler = any(
         shutil.which(cc) is not None
         for cc in ["cl", "g++", "clang++", "c++"]
     )
     if not has_compiler:
-        has_compiler = _get_local_mingw_bin() is not None
+        has_compiler = mingw_bin is not None
 
     return has_cmake and has_compiler
 
@@ -591,7 +579,7 @@ def check_installed_gpu_support(fresh_subprocess: bool = False) -> dict:
         try:
             pkg_dir = os.path.dirname(llama_cpp.__file__)
             gpu_indicators = ["cublas", "cuda", "metal", "vulkan", "sycl", "opencl", "hipblas"]
-            for root, _dirs, files in os.walk(pkg_dir):
+            for _root, _dirs, files in os.walk(pkg_dir):
                 for f in files:
                     if any(ind in f.lower() for ind in gpu_indicators):
                         result["gpu_offload_supported"] = True
@@ -624,15 +612,15 @@ def detect_best_backend() -> DetectionResult:
     is_64bit = struct.calcsize("P") * 8 == 64
 
     # Try each backend in priority order
-    detectors = [
-        ("NVIDIA/CUDA", detect_nvidia),
-        ("Apple/Metal", detect_apple_metal),
-        ("Intel/SYCL", detect_intel),
-        ("AMD/ROCm", detect_amd_rocm),
-        ("Vulkan", detect_vulkan),
-    ]
+    detectors = (
+        detect_nvidia,
+        detect_apple_metal,
+        detect_intel,
+        detect_amd_rocm,
+        detect_vulkan,
+    )
 
-    for name, detector in detectors:
+    for detector in detectors:
         try:
             result = detector()
             if result and result.recommended_backend != "cpu":
@@ -644,7 +632,7 @@ def detect_best_backend() -> DetectionResult:
                     result.install_method = "default"
                     result.install_command = get_cpu_install_command()
                 return result
-        except Exception as e:
+        except Exception:
             # Never let a detection error crash the whole pipeline
             pass
 
@@ -723,31 +711,6 @@ def print_human_readable(det: DetectionResult):
 # ── Build Tools Installation ──────────────────────────────────────
 
 
-def get_winget_path() -> Optional[str]:
-    """Find winget executable, checking PATH and common Windows install locations."""
-    # Check PATH first
-    winget = shutil.which("winget")
-    if winget:
-        return winget
-
-    # Check common WindowsApps location
-    user_home = os.path.expanduser("~")
-    winget_path = os.path.join(user_home, "AppData", "Local", "Microsoft", "WindowsApps", "winget.exe")
-    if os.path.isfile(winget_path):
-        return winget_path
-
-    return None
-
-
-def is_winget_available() -> bool:
-    """Check if winget (Windows Package Manager) is available."""
-    winget = get_winget_path()
-    if not winget:
-        return False
-    result = run_cmd([winget, "--version"], timeout=5)
-    return result is not None and result.returncode == 0
-
-
 def write_build_log(label: str, proc: subprocess.CompletedProcess) -> None:
     """Append build output to build_log.txt for debugging failed builds."""
     try:
@@ -803,162 +766,17 @@ def find_vcvars() -> Optional[str]:
     return None
 
 
-def install_vs_build_tools() -> dict:
-    """
-    Install Visual Studio 2022 Build Tools with C++ workload.
-    Required for SYCL builds (icx/icpx need MSVC's linker).
-
-    Tries:
-      1. winget via PowerShell (most reliable on Windows 10/11)
-      2. Direct download of VS Build Tools installer from Microsoft
-
-    Returns dict with 'success', 'method', and 'error' keys.
-    """
-    result = {"success": False, "method": "none", "error": None}
-
-    # Already installed?
-    vcvars = find_vcvars()
-    if vcvars:
-        result["success"] = True
-        result["method"] = "already_installed"
-        return result
-
-    # ── Method 1: winget via PowerShell ──────────────────────────────
-    print("  [*] Installing Visual Studio Build Tools via winget...")
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             "winget install --id Microsoft.VisualStudio.2022.BuildTools "
-             "--override '--wait --passive "
-             "--add Microsoft.VisualStudio.Workload.VCTools "
-             "--includeRecommended' "
-             "--accept-source-agreements --accept-package-agreements"],
-            capture_output=True, text=True, timeout=3600,  # 60 min max
-        )
-        if proc.returncode == 0:
-            # Verify it actually installed
-            vcvars = find_vcvars()
-            if vcvars:
-                print(f"  [OK] VS Build Tools installed via winget ({vcvars})")
-                result["success"] = True
-                result["method"] = "winget"
-                return result
-            else:
-                print("  [!] winget reported success but vcvarsall.bat not found")
-                print("  [!] VS Build Tools may need a system restart to register")
-        else:
-            stderr_short = (proc.stderr or proc.stdout or "")[-300:]
-            print(f"  [!] winget install failed (exit {proc.returncode})")
-            write_build_log("VS Build Tools (winget)", proc)
-    except subprocess.TimeoutExpired:
-        print("  [!] winget install timed out after 60 minutes")
-    except FileNotFoundError:
-        print("  [!] PowerShell not found")
-    except Exception as e:
-        print(f"  [!] winget error: {e}")
-
-    # ── Method 2: Direct download via PowerShell ─────────────────────
-    print("  [*] Trying direct download of VS Build Tools installer...")
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tools_dir = os.path.join(project_root, ".build_tools")
-    os.makedirs(tools_dir, exist_ok=True)
-    installer_path = os.path.join(tools_dir, "vs_buildtools.exe")
-
-    download_url = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
-
-    try:
-        dl_cmd = (
-            f"$ProgressPreference = 'SilentlyContinue'; "
-            f"Invoke-WebRequest -Uri '{download_url}' "
-            f"-OutFile '{installer_path}' -UseBasicParsing"
-        )
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", dl_cmd],
-            capture_output=True, text=True, timeout=600,
-        )
-
-        if proc.returncode != 0 or not os.path.isfile(installer_path):
-            result["error"] = "Failed to download VS Build Tools installer"
-            return result
-
-        file_size = os.path.getsize(installer_path)
-        if file_size < 500_000:  # Should be at least ~4 MB
-            result["error"] = "Downloaded file too small — may be corrupted"
-            try:
-                os.remove(installer_path)
-            except OSError:
-                pass
-            return result
-
-        print(f"  [OK] Downloaded ({file_size // (1024*1024)} MB). Running installer...")
-
-        # Run silent install with C++ workload
-        proc = subprocess.run(
-            [installer_path, "--wait", "--passive", "--norestart",
-             "--add", "Microsoft.VisualStudio.Workload.VCTools",
-             "--includeRecommended"],
-            capture_output=True, text=True, timeout=3600,
-        )
-        write_build_log("VS Build Tools (direct installer)", proc)
-
-        # Clean up installer
-        try:
-            if os.path.isfile(installer_path):
-                os.remove(installer_path)
-        except OSError:
-            pass
-
-        if proc.returncode == 0 or proc.returncode == 3010:
-            # 3010 = success, reboot required
-            vcvars = find_vcvars()
-            if vcvars:
-                print(f"  [OK] VS Build Tools installed ({vcvars})")
-                result["success"] = True
-                result["method"] = "direct_download"
-                return result
-            elif proc.returncode == 3010:
-                result["error"] = (
-                    "VS Build Tools installed but requires a system restart. "
-                    "Please restart your computer and try again."
-                )
-                return result
-            else:
-                result["error"] = (
-                    "Installer completed but vcvarsall.bat not found. "
-                    "Try restarting and running again."
-                )
-                return result
-        else:
-            result["error"] = (
-                f"VS Build Tools installer exited with code {proc.returncode}. "
-                "Check build_log.txt for details."
-            )
-            return result
-
-    except subprocess.TimeoutExpired:
-        result["error"] = "VS Build Tools installer timed out after 60 minutes"
-    except Exception as e:
-        result["error"] = f"VS Build Tools install error: {e}"
-    finally:
-        try:
-            if os.path.isfile(installer_path):
-                os.remove(installer_path)
-        except OSError:
-            pass
-
-    return result
-
-
 def install_build_tools() -> dict:
     """
     Install build tools needed for Vulkan source build.
-    Uses zero-admin methods: pip for cmake, w64devkit for C++ compiler.
+    Uses zero-admin methods: pip for cmake, MinGW-w64 for C++ compiler.
     Returns a dict with installation results.
     """
     results = {"success": True, "installed": [], "failed": [], "skipped": []}
 
     # 1. CMake via pip (no admin needed)
-    cmake_path = shutil.which("cmake")
+    scripts_cmake = os.path.join(os.path.dirname(sys.executable), "Scripts", "cmake.exe")
+    cmake_path = shutil.which("cmake") or (scripts_cmake if os.path.isfile(scripts_cmake) else None)
     if cmake_path:
         print(f"  [OK] CMake already installed ({cmake_path})")
         results["skipped"].append("CMake")
@@ -981,9 +799,10 @@ def install_build_tools() -> dict:
             results["failed"].append(f"CMake ({e})")
             results["success"] = False
 
-    # 2. C++ Compiler: check MSVC first, then w64devkit
+    # 2. C++ Compiler: check MSVC, system GCC, or cached portable MinGW
     vcvars = find_vcvars()
     has_gcc = shutil.which("g++") or shutil.which("gcc")
+    cached_mingw = get_mingw_bin()
 
     if vcvars:
         print(f"  [OK] MSVC compiler found ({vcvars})")
@@ -991,8 +810,10 @@ def install_build_tools() -> dict:
     elif has_gcc:
         print(f"  [OK] GCC compiler found ({has_gcc})")
         results["skipped"].append("C++ Compiler (GCC)")
+    elif cached_mingw:
+        print(f"  [OK] Portable MinGW compiler found ({cached_mingw})")
+        results["skipped"].append("C++ Compiler (MinGW)")
     else:
-        # Download w64devkit (portable MinGW, no admin needed)
         print("  [*] Downloading portable C++ compiler (MinGW-w64)...")
         mingw_result = download_mingw()
         if mingw_result:
@@ -1126,9 +947,18 @@ def get_mingw_bin() -> Optional[str]:
     """Get the MinGW-w64 bin directory if it exists."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(script_dir)
-    mingw_bin = os.path.join(project_root, ".build_tools", "mingw64", "bin")
+    tools_dir = os.path.join(project_root, ".build_tools")
+    mingw_bin = os.path.join(tools_dir, "mingw64", "bin")
     if os.path.isfile(os.path.join(mingw_bin, "g++.exe")):
         return mingw_bin
+    if os.path.isdir(tools_dir):
+        try:
+            for name in os.listdir(tools_dir):
+                candidate = os.path.join(tools_dir, name, "bin", "g++.exe")
+                if os.path.isfile(candidate):
+                    return os.path.dirname(candidate)
+        except OSError:
+            pass
     return None
 
 
@@ -1211,14 +1041,14 @@ def setup_vulkan_sdk() -> Optional[str]:
             urllib.request.urlretrieve(headers_url, zip_path)
 
             with zipfile.ZipFile(zip_path, "r") as zf:
-                # Extract only the include/vulkan directory
+                include_abs = os.path.abspath(include_dir)
                 for member in zf.namelist():
-                    # Files are like: Vulkan-Headers-v1.4.318/include/vulkan/vulkan.h
                     if "/include/" in member and not member.endswith("/"):
-                        # Strip the top-level directory
                         parts = member.split("/include/", 1)
                         if len(parts) == 2:
-                            target = os.path.join(include_dir, parts[1].replace("/", os.sep))
+                            target = os.path.abspath(os.path.join(include_abs, parts[1].replace("/", os.sep)))
+                            if os.path.commonpath([include_abs, target]) != include_abs:
+                                continue
                             os.makedirs(os.path.dirname(target), exist_ok=True)
                             with zf.open(member) as src, open(target, "wb") as dst:
                                 dst.write(src.read())
@@ -1281,8 +1111,7 @@ def setup_vulkan_sdk() -> Optional[str]:
                     )
                     lib_created = os.path.isfile(os.path.join(lib_dir, "vulkan-1.lib"))
 
-            # E5: If gendef/dlltool are missing or failed, copy the DLL directly.
-            # CMake's FindVulkan will accept it as a fallback import library.
+            # If gendef/dlltool are missing or failed, copy the DLL directly so CMake FindVulkan can use it.
             if not lib_created:
                 import shutil as _shutil
                 _shutil.copy2(vulkan_dll, os.path.join(lib_dir, "vulkan-1.lib"))
@@ -1409,10 +1238,11 @@ def build_vulkan_llama() -> dict:
         if w64_bin and w64_bin not in env.get("PATH", ""):
             env["PATH"] = w64_bin + os.pathsep + env.get("PATH", "")
 
-        # Force MinGW Makefiles generator (otherwise cmake defaults to VS)
+        # Force MinGW Makefiles generator on Windows (otherwise cmake defaults to VS)
         env["CMAKE_ARGS"] = "-DGGML_VULKAN=on"
-        env["CMAKE_GENERATOR"] = "MinGW Makefiles"
-        env["FORCE_CMAKE"] = "1"
+        if sys.platform == "win32":
+            env["CMAKE_GENERATOR"] = "MinGW Makefiles"
+            env["FORCE_CMAKE"] = "1"
     else:
         result["error"] = "No C++ compiler found. Run: python backend/gpu_detect.py --install-tools"
         print(f"  [!] {result['error']}")
@@ -1423,13 +1253,11 @@ def build_vulkan_llama() -> dict:
 
     try:
         if use_cmd_wrapper:
-            # Must pass as string (not list) so Python doesn't re-quote
-            # the compound command. Lists cause double-quoting on paths
-            # with spaces, which breaks cmd.exe parsing.
             proc = subprocess.run(
-                f'cmd /c {full_cmd}',
+                full_cmd,
                 capture_output=True, text=True, timeout=1200,
                 shell=True,
+                env=env,
             )
         else:
             proc = subprocess.run(

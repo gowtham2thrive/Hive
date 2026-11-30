@@ -117,11 +117,6 @@ def load_config() -> dict:
         return dict(_read_config_unlocked())
 
 
-def save_config(new_cfg: dict) -> None:
-    with _config_lock:
-        _write_config_unlocked(dict(new_cfg))
-
-
 def _ensure_initial_models_dir() -> str:
     cfg = load_config()
     models_dir = cfg.get("models_dir") or DEFAULT_MODELS_DIR
@@ -154,6 +149,8 @@ def validate_models_dir(raw_path: str) -> str:
         raise ValueError("models_dir cannot be empty")
 
     norm = os.path.normpath(os.path.abspath(cleaned))
+    if os.path.isfile(norm):
+        raise ValueError("Cannot use an existing file as models path")
     p = Path(norm)
 
     # Reject drive roots / filesystem root (e.g., C:\ or /)
@@ -196,14 +193,16 @@ def set_models_dir(new_dir: str, persist: bool = True) -> str:
 
 # ── Path & Repo Security Validation ────────────────────────────────
 
-_REPO_ID_PATTERN = re.compile(r"^[\w.-]+/[\w.-]+$")
+_REPO_ID_PATTERN = re.compile(r"[\w.-]+/[\w.-]+")
 
 
 def validate_repo_id(repo_id: str) -> str:
     """Validate that repo_id is 'local' or a valid HuggingFace 'owner/model' ID."""
     if repo_id == "local":
         return repo_id
-    if not repo_id or not _REPO_ID_PATTERN.match(repo_id):
+    if not repo_id or any(ch in repo_id for ch in ("\x00", "\n", "\r")) or not _REPO_ID_PATTERN.fullmatch(repo_id):
+        raise ValueError("Invalid repo_id format. Expected 'owner/model-name'.")
+    if any(not part or part in (".", "..") or part.startswith(".") for part in repo_id.split("/")):
         raise ValueError("Invalid repo_id format. Expected 'owner/model-name'.")
     return repo_id
 
@@ -247,6 +246,19 @@ def resolve_repo_file_path(models_dir: str, repo_id: str, filename: str) -> str:
 # ── Shared Local Model Scanner ─────────────────────────────────────
 
 
+def parse_local_relpath(rel_path: str) -> tuple[str, str, str]:
+    """Split a models-dir-relative path into (repo_id, rel_filename, composite_key)."""
+    parts = rel_path.replace("\\", "/").split("/")
+    if len(parts) >= 3:
+        # owner/model-name/[optional-subpath/]file.gguf
+        repo_id = "/".join(parts[:2])
+        filename = "/".join(parts[2:])
+    else:
+        repo_id = "local"
+        filename = "/".join(parts)
+    return repo_id, filename, f"{repo_id}/{filename}"
+
+
 def scan_local_models(models_dir: Optional[str] = None) -> list[dict]:
     """Scan models_dir recursively once for completed .gguf files."""
     base = models_dir or get_models_dir()
@@ -260,18 +272,7 @@ def scan_local_models(models_dir: Optional[str] = None) -> list[dict]:
             continue
         rel_path = os.path.relpath(filepath, base_abs).replace("\\", "/")
         parts = rel_path.split("/")
-        if len(parts) >= 3:
-            # owner/model-name/[optional-subpath/]file.gguf
-            repo_id = "/".join(parts[:2])
-            filename = "/".join(parts[2:])
-        elif len(parts) == 2:
-            repo_id = parts[0]
-            filename = parts[1]
-        else:
-            repo_id = "local"
-            filename = parts[0]
-
-        composite_key = f"{repo_id}/{filename}"
+        repo_id, filename, composite_key = parse_local_relpath(rel_path)
         try:
             size_bytes = os.path.getsize(filepath)
         except OSError:

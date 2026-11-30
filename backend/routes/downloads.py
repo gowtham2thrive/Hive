@@ -20,19 +20,14 @@ from backend.config import (
 )
 from backend.downloader import (
     cancel_download,
+    delete_local_file,
     dismiss_download,
     download_model_file,
-    get_active_downloads,
     pause_download,
-    delete_local_file,
+    register_progress_listener,
+    reserve_download,
+    unregister_progress_listener,
 )
-
-# Optional listener registration (added in Phase 4 downloader upgrade)
-try:
-    from backend.downloader import register_progress_listener, unregister_progress_listener
-except ImportError:
-    register_progress_listener = None
-    unregister_progress_listener = None
 
 router = APIRouter(tags=["downloads"])
 
@@ -69,14 +64,12 @@ def _validate_inputs(repo_id: str, filename: str) -> tuple[str, str]:
 @router.post("/api/download")
 def start_download(req: DownloadRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
-    active = get_active_downloads()
-    composite_key = f"{repo_id}/{filename}"
-    if composite_key in active:
-        st = active[composite_key]["status"]
-        if st in ("queued", "starting", "downloading", "completed") or st.startswith("reconnecting"):
-            return {"message": "Download already in progress or completed."}
+    if repo_id == "local":
+        raise HTTPException(status_code=400, detail="Cannot download from local pseudo-repository.")
 
     target_dir = get_models_dir()
+    if not reserve_download(repo_id, filename, target_dir):
+        return {"message": "Download already in progress or completed."}
 
     def download_task():
         try:
@@ -136,6 +129,8 @@ def handle_delete_file(req: FileActionRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     try:
         delete_local_file(repo_id, filename, get_models_dir())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {"message": f"Deleted {filename}"}
@@ -151,12 +146,12 @@ def handle_dismiss_download(req: FileActionRequest):
 
 @router.websocket("/ws/progress")
 async def websocket_progress(websocket: WebSocket):
+    from backend.downloader import get_active_downloads
+
     await websocket.accept()
     loop = asyncio.get_running_loop()
     wake_event = asyncio.Event()
-
-    if register_progress_listener is not None:
-        register_progress_listener(loop, wake_event)
+    register_progress_listener(loop, wake_event)
 
     last_snapshot = None
     try:
@@ -166,22 +161,18 @@ async def websocket_progress(websocket: WebSocket):
                 await websocket.send_json(active)
                 last_snapshot = active
 
-            if register_progress_listener is not None:
-                wake_event.clear()
-                # Re-check immediately after clearing to avoid missed-wakeup races
-                if get_active_downloads() != last_snapshot:
-                    continue
-                try:
-                    await asyncio.wait_for(wake_event.wait(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    # Keepalive / periodic resync
-                    pass
-            else:
-                await asyncio.sleep(1.0)
+            wake_event.clear()
+            # Re-check immediately after clearing to avoid missed-wakeup races
+            if get_active_downloads() != last_snapshot:
+                continue
+            try:
+                await asyncio.wait_for(wake_event.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                # Keepalive / periodic resync
+                pass
     except WebSocketDisconnect:
         logger.debug("Progress WebSocket client disconnected")
     except Exception as exc:
         logger.warning("Progress WebSocket error: %s", exc)
     finally:
-        if unregister_progress_listener is not None:
-            unregister_progress_listener(loop, wake_event)
+        unregister_progress_listener(loop, wake_event)

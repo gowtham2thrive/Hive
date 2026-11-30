@@ -22,9 +22,9 @@ async def lifespan(app: FastAPI):
     await init_db()
     logger.info("Hive database initialized.")
     yield
-    from backend.chat_model_manager import chat_model_manager
+    from backend.model_manager import model_manager
 
-    chat_model_manager.unload_model()
+    model_manager.unload_model()
     await close_db()
     logger.info("Hive model unloaded. Database closed.")
 
@@ -42,6 +42,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_static_cache_headers(request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
 
 # Register API routers (model/chat/system/downloads before discovery's wildcard {repo_id:path})
 app.include_router(system.router)

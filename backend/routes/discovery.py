@@ -12,7 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from huggingface_hub import HfApi
 
-from backend.config import HF_CACHE_TTL
+from backend.config import HF_CACHE_TTL, validate_repo_id
 
 router = APIRouter(tags=["discovery"])
 
@@ -60,8 +60,8 @@ def _search_hf_sync(query: str) -> list[dict]:
         result.append({
             "id": m.id,
             "author": m.author or (m.id.split("/")[0] if "/" in m.id else "Unknown"),
-            "downloads": getattr(m, "downloads", 0),
-            "likes": getattr(m, "likes", 0),
+            "downloads": getattr(m, "downloads", 0) or 0,
+            "likes": getattr(m, "likes", 0) or 0,
         })
 
     if not result:
@@ -71,8 +71,8 @@ def _search_hf_sync(query: str) -> list[dict]:
                 result.append({
                     "id": m.id,
                     "author": m.author or (m.id.split("/")[0] if "/" in m.id else "Unknown"),
-                    "downloads": getattr(m, "downloads", 0),
-                    "likes": getattr(m, "likes", 0),
+                    "downloads": getattr(m, "downloads", 0) or 0,
+                    "likes": getattr(m, "likes", 0) or 0,
                 })
     return result
 
@@ -95,12 +95,29 @@ def _get_model_info_sync(repo_id: str) -> dict:
                 "quant": _extract_quant(rfilename),
             })
 
+    card_data = getattr(info, "cardData", None)
+    if card_data is not None and hasattr(card_data, "to_dict"):
+        card_data = card_data.to_dict()
+
     return {
         "id": info.id,
         "files": files,
         "file_details": file_details,
-        "description": info.cardData if hasattr(info, "cardData") else None,
+        "description": card_data,
     }
+
+
+def _hf_http_exception(exc: Exception) -> HTTPException:
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if status_code == 404 or "Repository Not Found" in str(exc) or "Entry Not Found" in str(exc):
+        return HTTPException(status_code=404, detail="Repository not found on Hugging Face")
+    if isinstance(exc, (OSError, TimeoutError)) or "HTTPError" in type(exc).__name__ or "Request" in type(exc).__name__:
+        return HTTPException(
+            status_code=502,
+            detail=f"Unable to reach Hugging Face: {exc}",
+        )
+    return HTTPException(status_code=500, detail=str(exc))
 
 
 @router.get("/api/search")
@@ -124,11 +141,18 @@ async def search_models(q: str):
             _search_cache[cache_key] = (time.monotonic(), result)
         return result
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise _hf_http_exception(exc) from exc
 
 
 @router.get("/api/model/{repo_id:path}")
 async def get_model_details(repo_id: str):
+    try:
+        repo_id = validate_repo_id(repo_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if repo_id == "local":
+        raise HTTPException(status_code=400, detail="Invalid repo_id format. Expected 'owner/model-name'.")
+
     now = time.monotonic()
     payload = None
     with _cache_lock:
@@ -145,13 +169,13 @@ async def get_model_details(repo_id: str):
                 _model_cache[repo_id] = (time.monotonic(), payload)
             payload = dict(payload)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            raise _hf_http_exception(exc) from exc
 
     # Enrich dynamically with live hardware fit rating
     hw = None
     try:
-        from backend.chat_model_manager import chat_model_manager
-        hw = await asyncio.to_thread(chat_model_manager.get_hardware_info)
+        from backend.model_manager import model_manager
+        hw = await asyncio.to_thread(model_manager.get_hardware_info)
     except Exception:
         hw = None
 

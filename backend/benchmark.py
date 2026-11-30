@@ -173,7 +173,7 @@ def benchmark_all_gpus(
     for gpu in usable:
         assert gpu.llama_index is not None
         key = _cache_key(model_path, gpu.name, gpu.llama_index)
-        if key in cache:
+        if key in cache and isinstance(cache[key], dict):
             try:
                 cached = GPUBenchmarkResult(**cache[key])
                 gpu.benchmark_cached = True
