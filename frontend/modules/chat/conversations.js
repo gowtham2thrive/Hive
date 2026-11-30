@@ -5,19 +5,33 @@
 import MarkdownRenderer from '../../markdown.js';
 import { $, state } from '../state.js';
 import { showToast } from '../ui.js';
-import { renderMessages, showWelcomeScreen } from './streaming.js';
+import { renderMessages, resetStreamingState, showWelcomeScreen, stopGeneration } from './streaming.js';
+
+function _abortActiveStreamForSwitch() {
+    if (!state.chat.isStreaming) return;
+    stopGeneration();
+    resetStreamingState();
+}
 
 export async function loadConversations() {
     try {
         const res = await fetch('/api/chat/conversations');
-        state.chat.conversations = await res.json();
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data)) throw new Error('Invalid conversations payload');
+        state.chat.conversations = data;
         renderConversationList($('chatSearchInput')?.value || '');
+        if (state.chat.currentConversationId) {
+            const current = data.find((c) => c.id === state.chat.currentConversationId);
+            const titleEl = $('chatTitle');
+            if (current && titleEl) titleEl.textContent = current.title;
+        }
     } catch (err) {
         console.error('[Hive Chat] Failed to load conversations:', err);
     }
 }
 
-export function renderConversationList(filter = '') {
+function renderConversationList(filter = '') {
     const list = $('chatConversationList');
     if (!list) return;
 
@@ -36,15 +50,21 @@ export function renderConversationList(filter = '') {
         return;
     }
 
-    list.innerHTML = filtered.map((conv) => `
-        <div class="chat-conv-item ${conv.id === state.chat.currentConversationId ? 'active' : ''}" data-id="${conv.id}">
+    list.innerHTML = filtered.map((conv) => {
+        const safeId = MarkdownRenderer.escapeHtml(conv.id);
+        return `
+        <div class="chat-conv-item ${conv.id === state.chat.currentConversationId ? 'active' : ''}" data-id="${safeId}">
             <span class="chat-conv-title">${MarkdownRenderer.escapeHtml(conv.title)}</span>
-            <button type="button" class="chat-conv-delete" data-delete-id="${conv.id}" title="Delete">✕</button>
+            <button type="button" class="chat-conv-delete" data-delete-id="${safeId}" title="Delete">✕</button>
         </div>
-    `).join('');
+    `;
+    }).join('');
 }
 
 export async function selectConversation(convId) {
+    if (state.chat.isStreaming && state.chat.currentConversationId !== convId) {
+        _abortActiveStreamForSwitch();
+    }
     state.chat.currentConversationId = convId;
     renderConversationList($('chatSearchInput')?.value || '');
 
@@ -54,15 +74,19 @@ export async function selectConversation(convId) {
 
     try {
         const res = await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (state.chat.currentConversationId !== convId) return;
         renderMessages(data.messages || []);
     } catch (err) {
+        if (state.chat.currentConversationId !== convId) return;
         console.error('[Hive Chat] Failed to load conversation:', err);
         showToast('Failed to load conversation', 'error');
     }
 }
 
-export function newChat() {
+function newChat() {
+    _abortActiveStreamForSwitch();
     state.chat.currentConversationId = null;
     const titleEl = $('chatTitle');
     if (titleEl) titleEl.textContent = 'New Chat';
@@ -84,9 +108,13 @@ export function handleConversationCreated(conv) {
     }
 }
 
-export async function deleteConversation(convId) {
+async function deleteConversation(convId) {
+    if (state.chat.isStreaming && state.chat.currentConversationId === convId) {
+        _abortActiveStreamForSwitch();
+    }
     try {
-        await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
+        const res = await fetch(`/api/chat/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         if (state.chat.currentConversationId === convId) newChat();
         await loadConversations();
     } catch {

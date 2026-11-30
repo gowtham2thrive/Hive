@@ -18,16 +18,24 @@ function gpuBackendLabel(backend) {
     return labels[backend] || (backend || 'CPU').toUpperCase();
 }
 
+let _hardwareLoaded = false;
+
+export function isHardwareLoaded() {
+    return _hardwareLoaded;
+}
+
 export async function loadHardwareInfo(force = false) {
     const systemInfo = $('chatSystemInfo');
     const systemWarning = $('chatSystemWarning');
     const systemActions = $('chatSystemActions');
-    if (!systemInfo) return;
+    const rebuildBtn = $('chatRebuildGPUBtn');
+    if (!systemInfo) return false;
 
     try {
         const url = force ? '/api/chat/hardware?force=true' : '/api/chat/hardware';
         const res = await fetch(url);
-        const hw = await res.json();
+        const hw = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(hw.detail || `Hardware HTTP ${res.status}`);
 
         const backendLabel = gpuBackendLabel(hw.gpu_backend);
         let badgeClass = 'cpu';
@@ -87,12 +95,19 @@ export async function loadHardwareInfo(force = false) {
             systemWarning.style.display = 'none';
         }
 
+        if (rebuildBtn) rebuildBtn.style.display = '';
         if (systemActions) {
             systemActions.style.display = (hw.backend_mismatch || hw.gpu_backend === 'none') ? 'flex' : 'none';
         }
+        _hardwareLoaded = true;
+        return true;
     } catch (err) {
         console.error('[Hive Chat] Hardware info failed:', err);
+        _hardwareLoaded = false;
         systemInfo.innerHTML = '<div class="chat-system-loading">Hardware detection unavailable</div>';
+        if (rebuildBtn) rebuildBtn.style.display = 'none';
+        if (systemActions) systemActions.style.display = 'flex';
+        return false;
     }
 }
 
@@ -120,7 +135,39 @@ function updateGpuSteps(currentStep, stepState) {
 function openModal() { $('gpuRebuildModal')?.classList.add('visible'); }
 function closeModal() { $('gpuRebuildModal')?.classList.remove('visible'); }
 
-export async function startGpuRebuildStream() {
+async function _showRebuildErrorUI(message) {
+    const statusText = $('gpuModalStatus');
+    const logEl = $('gpuModalLog');
+    const logToggle = $('gpuLogToggle');
+    const actions = $('gpuModalActions');
+    const closeBtn = $('gpuModalClose');
+
+    if (statusText) {
+        statusText.textContent = message;
+        statusText.className = 'gpu-modal-status-text error';
+    }
+    if (logToggle) logToggle.style.display = 'inline-block';
+    if (closeBtn) closeBtn.style.display = 'inline-flex';
+
+    try {
+        const logRes = await fetch('/api/chat/gpu/rebuild/log');
+        const logData = await logRes.json();
+        if (logEl) logEl.textContent = logData.log || 'No build log available.';
+    } catch {
+        if (logEl) logEl.textContent = 'Could not load build_log.txt.';
+    }
+
+    if (actions) {
+        actions.innerHTML = `
+            <button type="button" class="gpu-modal-btn" id="gpuModalErrClose">Close</button>
+            <button type="button" class="gpu-modal-btn danger" id="gpuModalRetry">↻ Retry</button>
+        `;
+        $('gpuModalErrClose')?.addEventListener('click', closeModal);
+        $('gpuModalRetry')?.addEventListener('click', startGpuRebuildStream);
+    }
+}
+
+async function startGpuRebuildStream() {
     const rebuildBtn = $('chatRebuildGPUBtn');
     const fill = $('gpuModalFill');
     const statusText = $('gpuModalStatus');
@@ -139,6 +186,7 @@ export async function startGpuRebuildStream() {
     updateGpuSteps('prerequisites', 'active');
 
     if (rebuildBtn) rebuildBtn.disabled = true;
+    let receivedTerminalEvent = false;
 
     try {
         const response = await fetch('/api/chat/gpu/rebuild/stream', { method: 'POST' });
@@ -174,10 +222,12 @@ export async function startGpuRebuildStream() {
                 else if (event.step === 'error') updateGpuSteps('build', 'error');
 
                 if (event.status === 'done') {
+                    receivedTerminalEvent = true;
                     if (statusText) statusText.className = 'gpu-modal-status-text success';
                     if (closeBtn) closeBtn.style.display = 'inline-flex';
                     if (actions) {
-                        actions.innerHTML = `<button type="button" class="gpu-modal-btn success" id="gpuModalDoneBtn">${event.restart_required ? 'Close & Restart Server' : 'Done'}</button>`;
+                        const btnText = event.restart_required ? 'Close (Restart Hive to apply)' : 'Done';
+                        actions.innerHTML = `<button type="button" class="gpu-modal-btn success" id="gpuModalDoneBtn">${btnText}</button>`;
                         $('gpuModalDoneBtn')?.addEventListener('click', () => {
                             closeModal();
                             loadHardwareInfo(true);
@@ -185,41 +235,21 @@ export async function startGpuRebuildStream() {
                     }
                     showToast(event.detail || 'GPU rebuild complete!', 'success');
                 } else if (event.status === 'error') {
-                    if (statusText) statusText.className = 'gpu-modal-status-text error';
-                    if (logToggle) logToggle.style.display = 'inline-block';
-                    if (closeBtn) closeBtn.style.display = 'inline-flex';
-
-                    try {
-                        const logRes = await fetch('/api/chat/gpu/rebuild/log');
-                        const logData = await logRes.json();
-                        if (logEl) logEl.textContent = logData.log || 'No build log available.';
-                    } catch {
-                        if (logEl) logEl.textContent = 'Could not load build_log.txt.';
-                    }
-
-                    if (actions) {
-                        actions.innerHTML = `
-                            <button type="button" class="gpu-modal-btn" id="gpuModalErrClose">Close</button>
-                            <button type="button" class="gpu-modal-btn danger" id="gpuModalRetry">↻ Retry</button>
-                        `;
-                        $('gpuModalErrClose')?.addEventListener('click', closeModal);
-                        $('gpuModalRetry')?.addEventListener('click', startGpuRebuildStream);
-                    }
+                    receivedTerminalEvent = true;
+                    await _showRebuildErrorUI(event.detail || 'GPU rebuild failed.');
                     showToast('GPU rebuild failed — inspect log', 'error');
                 }
             }
         }
+
+        if (!receivedTerminalEvent) {
+            updateGpuSteps('build', 'error');
+            await _showRebuildErrorUI('Build stream ended unexpectedly before completion.');
+            showToast('GPU rebuild stream interrupted', 'error');
+        }
     } catch (err) {
-        if (statusText) {
-            statusText.textContent = `Build error: ${err.message}`;
-            statusText.className = 'gpu-modal-status-text error';
-        }
         updateGpuSteps('prerequisites', 'error');
-        if (closeBtn) closeBtn.style.display = 'inline-flex';
-        if (actions) {
-            actions.innerHTML = '<button type="button" class="gpu-modal-btn" id="gpuModalErrClose">Close</button>';
-            $('gpuModalErrClose')?.addEventListener('click', closeModal);
-        }
+        await _showRebuildErrorUI(`Build error: ${err.message}`);
         showToast(`GPU rebuild error: ${err.message}`, 'error');
     } finally {
         if (rebuildBtn) rebuildBtn.disabled = false;
@@ -233,11 +263,14 @@ export function bindHardwareEvents() {
         if (!btn) return;
         btn.disabled = true;
         btn.innerHTML = '<div class="spinner" style="width:14px;height:14px;"></div> Detecting...';
-        await loadHardwareInfo(true);
-        showToast('Hardware re-detected', 'success');
-        btn.disabled = false;
-        btn.innerHTML = '<i data-feather="search" style="width:14px;height:14px;"></i> Re-detect Hardware';
-        renderIcons(btn.parentElement);
+        try {
+            const ok = await loadHardwareInfo(true);
+            showToast(ok ? 'Hardware re-detected' : 'Hardware detection unavailable', ok ? 'success' : 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = '<i data-feather="search" style="width:14px;height:14px;"></i> Re-detect Hardware';
+            renderIcons(btn.parentElement);
+        }
     });
     $('gpuModalClose')?.addEventListener('click', closeModal);
     $('gpuLogToggle')?.addEventListener('click', () => {

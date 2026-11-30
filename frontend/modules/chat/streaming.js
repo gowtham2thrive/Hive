@@ -1,13 +1,12 @@
 /**
  * streaming.js — Two-node incremental DOM streaming + dirty-flag event-driven rAF scheduler.
  *
- * Improvements over Hive v1 & Reference:
- *  - Stable completed blocks are appended via _stableEl.insertAdjacentHTML('beforeend', ...)
- *    and NEVER re-parsed or replaced mid-stream.
- *  - Dirty-flag scheduler triggers rAF ONLY when new tokens arrive (zero idle 60-120Hz polling).
- *  - Indented & tilde code fence tracking prevents splitting inside open fences.
- *  - Stores original markdown in data-raw for lossless copy-to-clipboard.
- *  - Displays TTFT + tok/s completion metrics pill.
+ * - Stable completed blocks are appended via stableEl.insertAdjacentHTML('beforeend', ...)
+ *   and never re-parsed or replaced mid-stream.
+ * - Dirty-flag scheduler triggers rAF only when new tokens arrive.
+ * - Indented & tilde code fence tracking prevents splitting inside open fences.
+ * - Stores original markdown in data-raw for lossless copy-to-clipboard.
+ * - Displays TTFT + tok/s completion metrics pill.
  */
 
 import MarkdownRenderer from '../../markdown.js';
@@ -46,7 +45,7 @@ export function autoResizeInput() {
     ta.style.height = `${Math.min(ta.scrollHeight, 200)}px`;
 }
 
-export function scrollToBottom(force = false) {
+function scrollToBottom(force = false) {
     const el = $('chatMessagesContainer');
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -74,7 +73,7 @@ export function showWelcomeScreen() {
     `;
 }
 
-export function createMessageElement(role, content) {
+function createMessageElement(role, content) {
     const div = document.createElement('div');
     div.className = `chat-message ${role}`;
 
@@ -160,6 +159,8 @@ function findStableSplitPoint() {
     let fenceOpen = inCodeFence;
     let marker = fenceMarker;
     let lastSafeBreak = stableBufferIndex;
+    let safeFenceOpen = inCodeFence;
+    let safeMarker = fenceMarker;
     const text = streamBuffer;
     let i = stableBufferIndex;
 
@@ -182,18 +183,19 @@ function findStableSplitPoint() {
                 }
                 i = j + 3;
                 while (i < text.length && text[i] !== '\n') i++;
-                if (i < text.length) i++;
                 continue;
             }
         }
 
         if (!fenceOpen && text[i] === '\n' && text[i + 1] === '\n') {
             lastSafeBreak = i + 2;
+            safeFenceOpen = fenceOpen;
+            safeMarker = marker;
         }
         i++;
     }
 
-    return { splitPoint: lastSafeBreak, fenceState: fenceOpen, nextMarker: marker };
+    return { splitPoint: lastSafeBreak, fenceState: safeFenceOpen, nextMarker: safeMarker };
 }
 
 function doIncrementalRender() {
@@ -306,7 +308,7 @@ export function updateStreamingStatus(message) {
 
 export function appendToken(token) {
     if (!currentAssistantMessage || !token) return;
-    streamBuffer += token;
+    streamBuffer += token.replace(/\r\n?/g, '\n');
     renderDirty = true;
     scheduleRender();
 }
@@ -319,22 +321,38 @@ function clearTimers() {
     renderDirty = false;
 }
 
-export function finishStreaming(convId, fullContent, metrics) {
+function _finalizeStreamingShell() {
     state.chat.isStreaming = false;
     const sendBtn = $('chatSendBtn');
     const stopBtn = $('chatStopBtn');
     if (sendBtn) sendBtn.style.display = 'flex';
     if (stopBtn) stopBtn.style.display = 'none';
-
     clearTimers();
+}
 
-    const finalMarkdown = fullContent || streamBuffer;
+function _clearStreamingRefs() {
+    currentAssistantMessage = null;
+    stableEl = null;
+    tailEl = null;
+    streamBuffer = '';
+    lastRenderedLength = 0;
+    stableBufferIndex = 0;
+    inCodeFence = false;
+}
+
+export function finishStreaming(convId, fullContent, metrics, { cancelled = false } = {}) {
+    _finalizeStreamingShell();
+
+    const finalMarkdown = (fullContent || streamBuffer).replace(/\r\n?/g, '\n');
     if (currentAssistantMessage && finalMarkdown) {
         currentAssistantMessage.innerHTML = MarkdownRenderer.render(finalMarkdown);
         currentAssistantMessage.setAttribute('data-raw', finalMarkdown);
     } else if (currentAssistantMessage) {
+        const emptyMsg = cancelled
+            ? 'Generation stopped.'
+            : 'No response generated. Try rephrasing your message.';
         currentAssistantMessage.innerHTML =
-            '<p class="md-paragraph" style="color: var(--text-secondary); font-style: italic;">No response generated. Try rephrasing your message.</p>';
+            `<p class="md-paragraph" style="color: var(--text-secondary); font-style: italic;">${emptyMsg}</p>`;
     }
 
     const streamingMsg = $('chat-streaming-message');
@@ -357,13 +375,7 @@ export function finishStreaming(convId, fullContent, metrics) {
         streamingMsg.removeAttribute('id');
     }
 
-    currentAssistantMessage = null;
-    stableEl = null;
-    tailEl = null;
-    streamBuffer = '';
-    lastRenderedLength = 0;
-    stableBufferIndex = 0;
-    inCodeFence = false;
+    _clearStreamingRefs();
 
     if (convId && !state.chat.currentConversationId) {
         state.chat.currentConversationId = convId;
@@ -372,14 +384,33 @@ export function finishStreaming(convId, fullContent, metrics) {
     scrollToBottom(true);
 }
 
-export function resetStreamingState() {
-    state.chat.isStreaming = false;
-    const sendBtn = $('chatSendBtn');
-    const stopBtn = $('chatStopBtn');
-    if (sendBtn) sendBtn.style.display = 'flex';
-    if (stopBtn) stopBtn.style.display = 'none';
+export function finishStreamingError(errorMessage) {
+    _finalizeStreamingShell();
 
-    clearTimers();
+    const streamingMsg = $('chat-streaming-message');
+    if (currentAssistantMessage) {
+        if (streamBuffer) {
+            currentAssistantMessage.innerHTML =
+                MarkdownRenderer.render(streamBuffer) +
+                `<p class="md-paragraph" style="color: var(--error, #ef4444); margin-top: 0.5rem;">${MarkdownRenderer.escapeHtml(errorMessage || 'Generation interrupted.')}</p>`;
+            currentAssistantMessage.setAttribute('data-raw', streamBuffer);
+        } else {
+            currentAssistantMessage.innerHTML =
+                `<p class="md-paragraph" style="color: var(--error, #ef4444); font-style: italic;">${MarkdownRenderer.escapeHtml(errorMessage || 'An error occurred')}</p>`;
+        }
+    }
+    if (streamingMsg) {
+        const timerEl = streamingMsg.querySelector('.chat-elapsed-timer');
+        if (timerEl) timerEl.style.display = 'none';
+        streamingMsg.removeAttribute('id');
+    }
+
+    _clearStreamingRefs();
+    scrollToBottom(true);
+}
+
+export function resetStreamingState() {
+    _finalizeStreamingShell();
 
     if (currentAssistantMessage && streamBuffer) {
         currentAssistantMessage.innerHTML = MarkdownRenderer.render(streamBuffer);
@@ -393,13 +424,7 @@ export function resetStreamingState() {
         streamingMsg.removeAttribute('id');
     }
 
-    currentAssistantMessage = null;
-    stableEl = null;
-    tailEl = null;
-    streamBuffer = '';
-    lastRenderedLength = 0;
-    stableBufferIndex = 0;
-    inCodeFence = false;
+    _clearStreamingRefs();
 }
 
 export function stopGeneration() {

@@ -9,7 +9,7 @@ import { formatBytes, formatEta, renderIcons, showToast } from './ui.js';
 function createDownloadCard(compositeKey, info) {
     const filename = compositeKey.split('/').pop();
     const repoId = info.repo_id;
-    const relFilename = repoId !== 'local' && compositeKey.startsWith(repoId + '/')
+    const relFilename = compositeKey.startsWith(repoId + '/')
         ? compositeKey.slice(repoId.length + 1)
         : filename;
 
@@ -100,20 +100,35 @@ async function postJson(url, body) {
     });
 }
 
+async function postJsonAction(url, body, errorLabel) {
+    try {
+        const res = await postJson(url, body);
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            showToast(data.detail || errorLabel, 'error');
+            return false;
+        }
+        return true;
+    } catch {
+        showToast(errorLabel, 'error');
+        return false;
+    }
+}
+
 async function cancelDownload(filename, repoId) {
-    try { await postJson('/api/cancel', { filename, repo_id: repoId }); } catch {}
+    await postJsonAction('/api/cancel', { filename, repo_id: repoId }, 'Failed to cancel download');
 }
 
 async function pauseDownload(filename, repoId) {
-    try { await postJson('/api/pause', { filename, repo_id: repoId }); } catch {}
+    await postJsonAction('/api/pause', { filename, repo_id: repoId }, 'Failed to pause download');
 }
 
 async function resumeDownload(filename, repoId) {
-    try { await postJson('/api/download', { repo_id: repoId, filename }); } catch {}
+    await postJsonAction('/api/download', { repo_id: repoId, filename }, 'Failed to resume download');
 }
 
 async function openFolder(filename, repoId) {
-    try { await postJson('/api/open_folder', { filename, repo_id: repoId }); } catch {}
+    await postJsonAction('/api/open_folder', { filename, repo_id: repoId }, 'Failed to open folder');
 }
 
 async function deleteFile(filename, repoId, btn) {
@@ -121,25 +136,29 @@ async function deleteFile(filename, repoId, btn) {
     if (btn) btn.innerHTML = '<div class="spinner" style="width:14px;height:14px;display:inline-block"></div>';
     try {
         const res = await postJson('/api/delete', { filename, repo_id: repoId });
-        if (!res.ok) throw new Error('Failed to delete');
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.detail || 'Failed to delete');
+        }
         const card = document.querySelector(`.download-card[data-composite="${CSS.escape(`${repoId}/${filename}`)}"]`);
         if (card) card.remove();
+        window.dispatchEvent(new CustomEvent('hive:models-changed'));
         showToast(`Deleted ${filename}`, 'info');
     } catch (err) {
         if (btn) {
             btn.innerHTML = '<i data-feather="trash-2"></i>';
             renderIcons(btn.parentElement);
         }
-        showToast('Failed to delete file', 'error');
+        showToast(err.message || 'Failed to delete file', 'error');
     }
 }
 
 async function dismissFile(filename, repoId) {
-    try {
-        await postJson('/api/dismiss', { filename, repo_id: repoId });
+    const ok = await postJsonAction('/api/dismiss', { filename, repo_id: repoId }, 'Failed to dismiss entry');
+    if (ok) {
         const card = document.querySelector(`.download-card[data-composite="${CSS.escape(`${repoId}/${filename}`)}"]`);
         if (card) card.remove();
-    } catch {}
+    }
 }
 
 function updateDownloadsUI(activeDownloads) {
@@ -147,9 +166,14 @@ function updateDownloadsUI(activeDownloads) {
     if (!downloadsContainer) return;
 
     const compositeKeys = Object.keys(activeDownloads);
+    const prevStatuses = updateDownloadsUI._prevStatuses || (updateDownloadsUI._prevStatuses = {});
+
     if (compositeKeys.length === 0) {
+        const hadCompleted = Object.values(prevStatuses).includes('completed');
+        Object.keys(prevStatuses).forEach((k) => delete prevStatuses[k]);
         downloadsContainer.innerHTML = "<div class='empty-downloads'>No local models or active downloads.</div>";
         dom.downloadBadge?.classList.add('hidden');
+        if (hadCompleted) window.dispatchEvent(new CustomEvent('hive:models-changed'));
         return;
     }
 
@@ -179,7 +203,21 @@ function updateDownloadsUI(activeDownloads) {
         if (key && !activeDownloads[key]) el.remove();
     });
 
+    let modelsChanged = false;
+    for (const oldKey of Object.keys(prevStatuses)) {
+        if (!activeDownloads[oldKey]) {
+            if (prevStatuses[oldKey] === 'completed') modelsChanged = true;
+            delete prevStatuses[oldKey];
+        }
+    }
+
     for (const [compositeKey, info] of Object.entries(activeDownloads)) {
+        const prev = prevStatuses[compositeKey];
+        const curr = info.status || '';
+        if (curr === 'completed' && prev && prev !== 'completed') {
+            modelsChanged = true;
+        }
+        prevStatuses[compositeKey] = curr;
         let card = downloadsContainer.querySelector(`.download-card[data-composite="${CSS.escape(compositeKey)}"]`);
         if (!card) {
             card = createDownloadCard(compositeKey, info);
@@ -235,9 +273,19 @@ function updateDownloadsUI(activeDownloads) {
             }
         }
     }
+    if (modelsChanged) {
+        window.dispatchEvent(new CustomEvent('hive:models-changed'));
+    }
 }
 
 function connectProgressWebSocket() {
+    if (
+        state.downloads.ws &&
+        (state.downloads.ws.readyState === WebSocket.OPEN ||
+            state.downloads.ws.readyState === WebSocket.CONNECTING)
+    ) {
+        return;
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws/progress`);
     state.downloads.ws = ws;
@@ -273,9 +321,15 @@ export function initDownloads() {
             btnBrowsePath.innerHTML = '<div class="spinner" style="width:14px;height:14px;"></div>';
             try {
                 const res = await fetch('/api/choose_directory');
-                const data = await res.json();
-                if (data.directory && downloadPathInput) downloadPathInput.value = data.directory;
-            } catch {}
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showToast(data.detail || 'Failed to open directory chooser', 'error');
+                } else if (data.directory && downloadPathInput) {
+                    downloadPathInput.value = data.directory;
+                }
+            } catch {
+                showToast('Failed to open directory chooser', 'error');
+            }
             btnBrowsePath.innerHTML = '<i data-feather="folder"></i>';
             renderIcons(btnBrowsePath.parentElement);
             btnBrowsePath.disabled = false;
@@ -294,6 +348,7 @@ export function initDownloads() {
                 if (res.ok) {
                     btnSavePath.textContent = 'Saved!';
                     btnSavePath.style.background = 'var(--success, #10b981)';
+                    window.dispatchEvent(new CustomEvent('hive:models-changed'));
                 } else {
                     const err = await res.json().catch(() => ({}));
                     btnSavePath.textContent = 'Failed';

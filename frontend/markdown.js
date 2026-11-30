@@ -1,14 +1,12 @@
 /**
  * markdown.js — Safe, single-pass Markdown-to-HTML converter for Hive.
  *
- * Fixes over v1 & Reference:
- *  - Single-pass lexer protects BOTH strings and comments before keyword/number spans
- *    (eliminates broken HTML attributes like <span class="hl-string">"hl-keyword"</span>).
- *  - Blocks dangerous link protocols (javascript:, data:, vbscript:).
- *  - Supports balanced single-level parens in URLs (e.g. Wikipedia links).
- *  - Safari-safe italic matching without lookbehind.
- *  - Handles markdown tables with or without trailing pipes and single header rows.
- *  - No inline onclick strings — copy buttons are handled via delegated listeners.
+ * - Single-pass lexer protects strings, HTML entities, and comments before keyword/number spans.
+ * - Blocks dangerous link protocols (javascript:, data:, vbscript:).
+ * - Supports balanced single-level parens in URLs.
+ * - Safari-safe italic matching without lookbehind.
+ * - Handles markdown tables with or without trailing pipes and single header rows.
+ * - No inline onclick strings — copy buttons are handled via delegated listeners.
  */
 
 export const MarkdownRenderer = (() => {
@@ -48,7 +46,13 @@ export const MarkdownRenderer = (() => {
         result = result.replace(
             /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g,
             (_, label, url) => {
-                const safe = escapeHtml(sanitizeUrl(url.replace(/&amp;/g, '&')));
+                const decoded = url
+                    .replace(/&amp;/g, '&')
+                    .replace(/&quot;/g, '"')
+                    .replace(/&#039;/g, "'")
+                    .replace(/&lt;/g, '<')
+                    .replace(/&gt;/g, '>');
+                const safe = escapeHtml(sanitizeUrl(decoded));
                 return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`;
             }
         );
@@ -87,18 +91,31 @@ export const MarkdownRenderer = (() => {
             sql: /\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|INDEX|JOIN|LEFT|ON|ORDER|BY|GROUP|LIMIT|AS|AND|OR|NOT|NULL)\b/gi,
         };
 
-        // Step 1: Extract strings & comments into placeholders (zero HTML emitted yet)
+        // Step 1: Extract strings, HTML entities, & comments into placeholders (zero HTML emitted yet)
         const tokens = [];
         const stash = (cls, text) => {
             const idx = tokens.length;
             tokens.push(`<span class="${cls}">${text}</span>`);
             return `\x00TOK${idx}\x00`;
         };
+        const stashRaw = (text) => {
+            const idx = tokens.length;
+            tokens.push(text);
+            return `\x00TOK${idx}\x00`;
+        };
 
-        escaped = escaped.replace(
-            /(&quot;(?:\\.|(?!&quot;).)*&quot;|&#039;(?:\\.|(?!&#039;).)*&#039;|\/\/[^\n]*|#[^\n]*)/g,
-            (match) => stash(match.startsWith('//') || match.startsWith('#') ? 'hl-comment' : 'hl-string', match)
-        );
+        const hashCommentLangs = new Set([
+            '', 'python', 'py', 'bash', 'sh', 'shell', 'zsh', 'yaml', 'yml', 'toml', 'ruby', 'rb', 'perl', 'r',
+        ]);
+        const strCommentRe = hashCommentLangs.has(normalizedLang)
+            ? /(?:(&quot;(?:\\.|(?!&quot;).)*&quot;|&#039;(?:\\.|(?!&#039;).)*&#039;)|(&#?\w+;)|(\/\/[^\n]*|#[^\n]*))/g
+            : /(?:(&quot;(?:\\.|(?!&quot;).)*&quot;|&#039;(?:\\.|(?!&#039;).)*&#039;)|(&#?\w+;)|(\/\/[^\n]*))/g;
+
+        escaped = escaped.replace(strCommentRe, (match, strTok, entityTok, commentTok) => {
+            if (strTok) return stash('hl-string', strTok);
+            if (entityTok) return stashRaw(entityTok);
+            return stash('hl-comment', commentTok);
+        });
 
         // Step 2: Language keywords into placeholders (so `class=` HTML attrs aren't emitted until Step 4)
         if (keywords[normalizedLang]) {
@@ -152,7 +169,7 @@ export const MarkdownRenderer = (() => {
     function render(markdown) {
         if (!markdown) return '';
 
-        const lines = markdown.split('\n');
+        const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
         const htmlParts = [];
         let i = 0;
 
@@ -254,20 +271,23 @@ export const MarkdownRenderer = (() => {
             while (
                 i < lines.length &&
                 lines[i].trim() !== '' &&
-                !lines[i].trim().startsWith('#') &&
+                !lines[i].trim().match(/^#{1,6}\s+.+$/) &&
                 !lines[i].trim().startsWith('```') &&
                 !lines[i].trim().startsWith('~~~') &&
                 !lines[i].trim().startsWith('|') &&
                 !lines[i].trim().startsWith('>') &&
+                !lines[i].trim().match(/^(-{3,}|\*{3,}|_{3,})$/) &&
                 !lines[i].trim().match(/^[-*+]\s+/) &&
                 !lines[i].trim().match(/^\d+\.\s+/)
             ) {
                 paraLines.push(lines[i].trim());
                 i++;
             }
-            if (paraLines.length > 0) {
-                htmlParts.push(`<p class="md-paragraph">${renderInline(paraLines.join(' '))}</p>`);
+            if (paraLines.length === 0) {
+                paraLines.push(trimmed);
+                i++;
             }
+            htmlParts.push(`<p class="md-paragraph">${renderInline(paraLines.join(' '))}</p>`);
         }
 
         return htmlParts.join('\n');

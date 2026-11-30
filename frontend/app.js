@@ -18,6 +18,7 @@ import {
     autoResizeInput,
     bindScrollTracking,
     finishStreaming,
+    finishStreamingError,
     injectStreamingDeps,
     resetInactivityWatchdog,
     resetStreamingState,
@@ -33,6 +34,7 @@ import {
 } from './modules/chat/settings.js';
 import {
     bindHardwareEvents,
+    isHardwareLoaded,
     loadHardwareInfo,
 } from './modules/chat/hardware-panel.js';
 
@@ -61,27 +63,57 @@ function switchView(view) {
     if (pair) {
         pair[0]?.classList.add('active');
         pair[1]?.classList.remove('hidden');
-        requestAnimationFrame(() => pair[1]?.classList.add('active'));
+        requestAnimationFrame(() => {
+            if (state.activeView === view) {
+                pair[1]?.classList.add('active');
+            }
+        });
     }
 
     if (view === 'chat') {
         if (!state.chat.initialized) {
             initChat();
         } else {
-            refreshModelList();
+            checkModelStatus({ autoRestore: false }).then(() => refreshModelList());
+            if (!isHardwareLoaded()) {
+                loadHardwareInfo();
+            }
+            if (!state.chat.ws || state.chat.ws.readyState === WebSocket.CLOSED) {
+                state.chat.reconnectAttempts = 0;
+                connectChatWebSocket();
+            }
         }
     }
 }
 
 // ── Chat WebSocket & Dispatch ──────────────────────────────────────
 
+let _hadWsDisconnect = false;
+let _everConnected = false;
+
 function connectChatWebSocket() {
+    if (
+        state.chat.ws &&
+        (state.chat.ws.readyState === WebSocket.OPEN ||
+            state.chat.ws.readyState === WebSocket.CONNECTING)
+    ) {
+        return;
+    }
+
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${location.host}/ws/chat`);
     state.chat.ws = ws;
 
     ws.onopen = () => {
+        _everConnected = true;
         state.chat.reconnectAttempts = 0;
+        if (_hadWsDisconnect) {
+            _hadWsDisconnect = false;
+            checkModelStatus({ autoRestore: true }).then(() => refreshModelList());
+            if (!isHardwareLoaded()) {
+                loadHardwareInfo();
+            }
+        }
     };
 
     ws.onmessage = (event) => {
@@ -93,6 +125,9 @@ function connectChatWebSocket() {
     };
 
     ws.onclose = () => {
+        if (_everConnected) {
+            _hadWsDisconnect = true;
+        }
         if (state.chat.isStreaming) resetStreamingState();
         if (state.chat.reconnectAttempts < state.chat.maxReconnectAttempts) {
             const delay = Math.min(1000 * Math.pow(2, state.chat.reconnectAttempts), 10000);
@@ -123,13 +158,19 @@ function handleChatWSMessage(data) {
         case 'heartbeat':
             break;
         case 'cancelled':
-            finishStreaming();
+            finishStreaming(data.conversation_id, data.full_content, null, { cancelled: true });
             showToast('Generation stopped', 'info');
             break;
-        case 'error':
-            finishStreaming();
-            showToast(data.message || 'An error occurred', 'error');
+        case 'error': {
+            const msg = data.message || 'An error occurred';
+            finishStreamingError(msg);
+            showToast(msg, 'error');
+            if (/no model loaded/i.test(msg)) {
+                checkModelStatus({ autoRestore: false }).then(() => refreshModelList());
+                $('chatSettingsPanel')?.classList.add('open');
+            }
             break;
+        }
     }
 }
 
@@ -139,11 +180,17 @@ function sendChatMessage() {
     if (!content || state.chat.isStreaming) return;
 
     if (!state.chat.isModelLoaded) {
-        showToast('Load a model first (click ⚙ Settings → Model)', 'error');
+        showToast('Load a model first (select one in Chat Settings)', 'error');
+        $('chatSettingsPanel')?.classList.add('open');
+        $('chatModelSelect')?.focus();
         return;
     }
     if (!state.chat.ws || state.chat.ws.readyState !== WebSocket.OPEN) {
-        showToast('Reconnecting to server...', 'error');
+        if (!state.chat.ws || state.chat.ws.readyState === WebSocket.CLOSED) {
+            state.chat.reconnectAttempts = 0;
+            connectChatWebSocket();
+        }
+        showToast('Reconnecting to server — try again in a moment...', 'error');
         return;
     }
 
@@ -189,8 +236,7 @@ function initChat() {
     showWelcomeScreen();
     connectChatWebSocket();
     loadConversations();
-    checkModelStatus();
-    refreshModelList();
+    checkModelStatus({ autoRestore: true }).then(() => refreshModelList());
     loadHardwareInfo();
 }
 
@@ -206,4 +252,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     initDiscover();
     initDownloads();
+    window.addEventListener('hive:models-changed', () => {
+        if (state.chat.initialized) refreshModelList();
+    });
 });

@@ -6,8 +6,30 @@
 import MarkdownRenderer from '../../markdown.js';
 import { $, state } from '../state.js';
 import { showToast } from '../ui.js';
+import { resetStreamingState } from './streaming.js';
 
 const LAST_MODEL_STORAGE_KEY = 'hive_last_model_path';
+const EXPLICIT_UNLOAD_STORAGE_KEY = 'hive_model_explicitly_unloaded';
+
+let _isModelActionPending = false;
+let _isBrowsing = false;
+let _autoRestoreFailed = false;
+
+function _setModelButtonsDisabled(disabled) {
+    const loadBtn = $('chatLoadModelBtn');
+    const unloadBtn = $('chatUnloadModelBtn');
+    const browseBtn = $('chatBrowseBtn');
+    if (loadBtn) loadBtn.disabled = disabled;
+    if (unloadBtn) unloadBtn.disabled = disabled;
+    if (browseBtn) browseBtn.disabled = disabled;
+}
+
+function _rememberCustomPath(path) {
+    if (!path) return;
+    if (!state.chat.customModelPaths.includes(path)) {
+        state.chat.customModelPaths.push(path);
+    }
+}
 
 function gpuBackendLabel(backend) {
     const labels = {
@@ -21,7 +43,7 @@ function gpuBackendLabel(backend) {
     return labels[backend] || (backend || 'CPU').toUpperCase();
 }
 
-export function updateModelUI(info) {
+function updateModelUI(info) {
     const dot = $('chatModelDot');
     const text = $('chatModelText');
     const infoCard = $('chatModelInfoCard');
@@ -78,15 +100,33 @@ export function updateModelUI(info) {
     }
 }
 
-export async function checkModelStatus() {
+export async function checkModelStatus({ autoRestore = false } = {}) {
     try {
         const res = await fetch('/api/chat/model/status');
+        if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
         const info = await res.json();
         state.chat.isModelLoaded = Boolean(info.loaded);
         state.chat.modelInfo = info;
         updateModelUI(info);
+
+        if (info.loaded && info.path) {
+            _autoRestoreFailed = false;
+            localStorage.setItem(LAST_MODEL_STORAGE_KEY, info.path);
+            localStorage.removeItem(EXPLICIT_UNLOAD_STORAGE_KEY);
+            _rememberCustomPath(info.path);
+        } else if (autoRestore && !_autoRestoreFailed && !_isModelActionPending) {
+            const explicitlyUnloaded = localStorage.getItem(EXPLICIT_UNLOAD_STORAGE_KEY) === 'true';
+            const lastPath = localStorage.getItem(LAST_MODEL_STORAGE_KEY);
+            if (!explicitlyUnloaded && lastPath) {
+                await _loadModelPath(lastPath, { isAutoRestore: true });
+            }
+        }
     } catch (err) {
         console.error('[Hive Chat] Model status check failed:', err);
+        state.chat.isModelLoaded = false;
+        state.chat.modelInfo = {};
+        _setModelError('');
+        updateModelUI({ loaded: false });
     }
 }
 
@@ -96,24 +136,38 @@ export async function refreshModelList() {
 
     try {
         const res = await fetch('/api/chat/model/list');
+        if (!res.ok) throw new Error(`Model list HTTP ${res.status}`);
         const models = await res.json();
-        const prevVal = select.value || localStorage.getItem(LAST_MODEL_STORAGE_KEY) || '';
+        if (!Array.isArray(models)) return;
+
+        const loadedPath = state.chat.isModelLoaded ? (state.chat.modelInfo?.path || '') : '';
+        const savedPath = localStorage.getItem(LAST_MODEL_STORAGE_KEY) || '';
+        const prevVal = loadedPath || select.value || savedPath;
 
         select.innerHTML = '<option value="">Select a local model...</option>';
         const seen = new Set();
+        let firstModelPath = '';
 
         models.forEach((m) => {
+            if (!m?.path || seen.has(m.path)) return;
             seen.add(m.path);
+            if (!firstModelPath) firstModelPath = m.path;
             const opt = document.createElement('option');
             opt.value = m.path;
             opt.textContent = `${m.filename} (${m.size_mb} MB)`;
             select.appendChild(opt);
         });
 
-        // Retain custom browsed paths across tab switches
-        state.chat.customModelPaths.forEach((p) => {
-            if (!seen.has(p)) {
+        // Retain custom browsed paths, loaded custom path, and remembered last path across reloads
+        const extraPaths = [
+            ...state.chat.customModelPaths,
+            ...(loadedPath ? [loadedPath] : []),
+            ...(savedPath ? [savedPath] : []),
+        ];
+        extraPaths.forEach((p) => {
+            if (p && !seen.has(p)) {
                 seen.add(p);
+                if (!firstModelPath) firstModelPath = p;
                 const opt = document.createElement('option');
                 opt.value = p;
                 opt.textContent = p.split(/[/\\]/).pop() || p;
@@ -123,20 +177,32 @@ export async function refreshModelList() {
 
         if (prevVal && seen.has(prevVal)) {
             select.value = prevVal;
+        } else if (firstModelPath) {
+            select.value = firstModelPath;
         }
     } catch (err) {
         console.error('[Hive Chat] Failed to list models:', err);
     }
 }
 
-export async function loadModel() {
-    const select = $('chatModelSelect');
-    const path = select?.value;
-    if (!path) {
-        showToast('Select a model first', 'error');
-        return;
+function _setModelError(message = '') {
+    const errEl = $('chatModelError');
+    if (!errEl) return;
+    if (message) {
+        errEl.textContent = message;
+        errEl.style.display = 'block';
+    } else {
+        errEl.textContent = '';
+        errEl.style.display = 'none';
     }
+}
 
+async function _loadModelPath(path, { isAutoRestore = false } = {}) {
+    if (!path || _isModelActionPending) return false;
+
+    _isModelActionPending = true;
+    _setModelButtonsDisabled(true);
+    if (!isAutoRestore) _setModelError('');
     const overlay = $('chatLoadingOverlay');
     overlay?.classList.add('visible');
 
@@ -146,43 +212,102 @@ export async function loadModel() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path }),
         });
-        const data = await res.json();
-        if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.model && data.model.loaded) {
+            _autoRestoreFailed = false;
+            _setModelError('');
             state.chat.isModelLoaded = true;
             state.chat.modelInfo = data.model;
             updateModelUI(data.model);
             localStorage.setItem(LAST_MODEL_STORAGE_KEY, path);
-            showToast(`Model loaded: ${data.model.filename}`, 'success');
-        } else {
-            showToast(data.detail || 'Failed to load model', 'error');
+            localStorage.removeItem(EXPLICIT_UNLOAD_STORAGE_KEY);
+            _rememberCustomPath(path);
+            await refreshModelList();
+            showToast(
+                isAutoRestore
+                    ? `Restored last model: ${data.model.filename}`
+                    : `Model loaded: ${data.model.filename}`,
+                'success'
+            );
+            return true;
         }
-    } catch {
-        showToast('Failed to load model', 'error');
+
+        if (isAutoRestore) {
+            _autoRestoreFailed = true;
+        }
+        if (res.status === 404) {
+            if (localStorage.getItem(LAST_MODEL_STORAGE_KEY) === path) {
+                localStorage.removeItem(LAST_MODEL_STORAGE_KEY);
+            }
+            state.chat.customModelPaths = state.chat.customModelPaths.filter((p) => p !== path);
+        }
+        const errMsg = data.detail || (isAutoRestore ? 'Could not auto-restore previous model' : `Failed to load model (${res.status})`);
+        await checkModelStatus({ autoRestore: false });
+        if (res.status === 404) {
+            await refreshModelList();
+        }
+        if (!isAutoRestore) _setModelError(errMsg);
+        showToast(errMsg, isAutoRestore ? 'info' : 'error');
+        return false;
+    } catch (err) {
+        if (isAutoRestore) _autoRestoreFailed = true;
+        const errMsg = isAutoRestore ? 'Could not auto-restore previous model' : `Failed to load model: ${err?.message || 'network error'}`;
+        await checkModelStatus({ autoRestore: false });
+        if (!isAutoRestore) _setModelError(errMsg);
+        showToast(errMsg, isAutoRestore ? 'info' : 'error');
+        return false;
     } finally {
         overlay?.classList.remove('visible');
+        _isModelActionPending = false;
+        _setModelButtonsDisabled(false);
     }
 }
 
-export async function unloadModel() {
+async function loadModel() {
+    const select = $('chatModelSelect');
+    const path = select?.value;
+    if (!path) {
+        showToast('Select a model first', 'error');
+        return;
+    }
+    await _loadModelPath(path, { isAutoRestore: false });
+}
+
+async function unloadModel() {
+    if (_isModelActionPending) return;
+    _isModelActionPending = true;
+    _setModelButtonsDisabled(true);
     try {
-        await fetch('/api/chat/model/unload', { method: 'POST' });
+        const res = await fetch('/api/chat/model/unload', { method: 'POST' });
+        if (!res.ok) throw new Error(`Unload HTTP ${res.status}`);
+        if (state.chat.isStreaming) {
+            resetStreamingState();
+        }
         state.chat.isModelLoaded = false;
         state.chat.modelInfo = {};
+        _setModelError('');
         updateModelUI({ loaded: false });
+        localStorage.setItem(EXPLICIT_UNLOAD_STORAGE_KEY, 'true');
         showToast('Model unloaded', 'info');
     } catch {
         showToast('Failed to unload model', 'error');
+    } finally {
+        _isModelActionPending = false;
+        _setModelButtonsDisabled(false);
     }
 }
 
-export async function browseModelFile() {
+async function browseModelFile() {
+    if (_isBrowsing || _isModelActionPending) return;
+    _isBrowsing = true;
+    const browseBtn = $('chatBrowseBtn');
+    if (browseBtn) browseBtn.disabled = true;
     try {
         const res = await fetch('/api/chat/model/pick');
+        if (!res.ok) throw new Error(`Picker HTTP ${res.status}`);
         const data = await res.json();
         if (data.selected && data.path) {
-            if (!state.chat.customModelPaths.includes(data.path)) {
-                state.chat.customModelPaths.push(data.path);
-            }
+            _rememberCustomPath(data.path);
             const select = $('chatModelSelect');
             if (select) {
                 if (!Array.from(select.options).some((o) => o.value === data.path)) {
@@ -197,6 +322,26 @@ export async function browseModelFile() {
         }
     } catch {
         showToast('File picker failed', 'error');
+    } finally {
+        _isBrowsing = false;
+        if (browseBtn && !_isModelActionPending) browseBtn.disabled = false;
+    }
+}
+
+function _applyTemperatureDisplay(rawValue) {
+    const val = parseFloat(rawValue);
+    if (Number.isNaN(val)) return;
+    state.chat.settings.temperature = val;
+    const valEl = $('chatTemperatureValue');
+    if (valEl) valEl.textContent = String(rawValue);
+
+    const label = $('chatTemperatureLabel');
+    if (label) {
+        if (val <= 0.1) label.textContent = 'Deterministic';
+        else if (val <= 0.4) label.textContent = 'Precise';
+        else if (val <= 0.8) label.textContent = 'Balanced';
+        else if (val <= 1.3) label.textContent = 'Creative';
+        else label.textContent = 'Wild';
     }
 }
 
@@ -214,20 +359,9 @@ export function bindSettingsEvents(switchViewFn) {
 
     const slider = $('chatTemperatureSlider');
     if (slider) {
+        _applyTemperatureDisplay(slider.value);
         slider.addEventListener('input', (e) => {
-            const val = parseFloat(e.target.value);
-            state.chat.settings.temperature = val;
-            const valEl = $('chatTemperatureValue');
-            if (valEl) valEl.textContent = e.target.value;
-
-            const label = $('chatTemperatureLabel');
-            if (label) {
-                if (val <= 0.1) label.textContent = 'Deterministic';
-                else if (val <= 0.4) label.textContent = 'Precise';
-                else if (val <= 0.8) label.textContent = 'Balanced';
-                else if (val <= 1.3) label.textContent = 'Creative';
-                else label.textContent = 'Wild';
-            }
+            _applyTemperatureDisplay(e.target.value);
         });
     }
 

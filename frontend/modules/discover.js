@@ -64,15 +64,15 @@ export function initDiscover() {
             const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`, {
                 signal: controller.signal,
             });
-            const models = await res.json();
+            const models = await res.json().catch(() => null);
             if (controller.signal.aborted) return;
 
             searchLoading.classList.add('hidden');
 
-            if (!Array.isArray(models)) {
+            if (!res.ok || !Array.isArray(models)) {
                 const errorLi = document.createElement('li');
                 errorLi.style.cssText = 'padding:1rem;color:var(--error);font-size:0.85rem';
-                errorLi.textContent = `Error: ${models.detail || 'Unknown error'}`;
+                errorLi.textContent = `Error: ${models?.detail || `Search failed (${res.status})`}`;
                 searchResults.appendChild(errorLi);
                 return;
             }
@@ -151,10 +151,13 @@ export function initDiscover() {
             const res = await fetch(`/api/model/${encodeRepoPath(modelInfo.id)}`, {
                 signal: controller.signal,
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (controller.signal.aborted) return;
 
             filesLoading.classList.add('hidden');
+            if (!res.ok) {
+                throw new Error(data.detail || `Failed to fetch model details (${res.status})`);
+            }
 
             const details = Array.isArray(data.file_details) && data.file_details.length > 0
                 ? data.file_details
@@ -233,7 +236,10 @@ export function initDiscover() {
                     filename,
                 }),
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.detail || `Download failed (${res.status})`);
+            }
             showToast(data.message || `Downloading ${filename}`, 'success');
         } catch (err) {
             showToast(`Failed to start download: ${err.message}`, 'error');

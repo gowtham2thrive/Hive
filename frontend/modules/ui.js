@@ -39,7 +39,7 @@ export function showToast(message, type = 'info') {
     toast.className = `chat-toast visible ${type}`;
     _toastTimer = setTimeout(() => {
         toast.classList.remove('visible');
-    }, 3000);
+    }, type === 'error' ? 7000 : 3500);
 }
 
 export function formatNumber(num) {
@@ -73,7 +73,7 @@ export function initGlobalDelegatedHandlers() {
         const codeCopyBtn = e.target.closest('.md-copy-btn');
         if (codeCopyBtn) {
             const codeEl = codeCopyBtn.closest('.md-code-block')?.querySelector('code');
-            if (codeEl) {
+            if (codeEl && navigator.clipboard?.writeText) {
                 navigator.clipboard.writeText(codeEl.textContent || '').then(() => {
                     codeCopyBtn.textContent = 'Copied!';
                     setTimeout(() => { codeCopyBtn.textContent = 'Copy'; }, 1500);
@@ -85,7 +85,7 @@ export function initGlobalDelegatedHandlers() {
         const msgCopyBtn = e.target.closest('.chat-msg-copy-btn');
         if (msgCopyBtn) {
             const contentEl = msgCopyBtn.closest('.chat-message')?.querySelector('.chat-message-content');
-            if (contentEl) {
+            if (contentEl && navigator.clipboard?.writeText) {
                 const raw = contentEl.getAttribute('data-raw') || contentEl.innerText || '';
                 navigator.clipboard.writeText(raw).then(() => {
                     msgCopyBtn.textContent = 'Copied!';

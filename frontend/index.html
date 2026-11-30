@@ -8,7 +8,22 @@
     <!-- Use Outfit and Inter for a modern, minimal typography mix -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=3">
+    <script type="importmap">
+    {
+        "imports": {
+            "/markdown.js": "/markdown.js?v=3",
+            "/modules/state.js": "/modules/state.js?v=3",
+            "/modules/ui.js": "/modules/ui.js?v=3",
+            "/modules/discover.js": "/modules/discover.js?v=3",
+            "/modules/downloads.js": "/modules/downloads.js?v=3",
+            "/modules/chat/conversations.js": "/modules/chat/conversations.js?v=3",
+            "/modules/chat/hardware-panel.js": "/modules/chat/hardware-panel.js?v=3",
+            "/modules/chat/settings.js": "/modules/chat/settings.js?v=3",
+            "/modules/chat/streaming.js": "/modules/chat/streaming.js?v=3"
+        }
+    }
+    </script>
     <!-- Feather Icons for clean minimal iconography -->
     <script src="https://unpkg.com/feather-icons"></script>
 </head>
@@ -158,12 +173,13 @@
                     <div class="chat-input-area">
                         <div class="chat-input-wrapper">
                             <textarea id="chatMessageInput"
-                                      placeholder="Send a message…"
+                                      placeholder="Checking model status…"
                                       rows="1"
-                                      autocomplete="off"></textarea>
+                                      autocomplete="off"
+                                      disabled></textarea>
                             <div class="chat-input-actions">
                                 <span class="chat-shortcut-hint">Ctrl + Enter</span>
-                                <button id="chatSendBtn" title="Send message" class="chat-send-btn">
+                                <button id="chatSendBtn" title="Send message" class="chat-send-btn" disabled>
                                     <i data-feather="send"></i>
                                 </button>
                                 <button id="chatStopBtn" title="Stop generation" class="chat-stop-btn" style="display: none;">
@@ -197,6 +213,7 @@
                                     <button class="chat-load-btn" id="chatLoadModelBtn">Load Model</button>
                                     <button class="chat-unload-btn" id="chatUnloadModelBtn" style="display: none;">Unload</button>
                                 </div>
+                                <div id="chatModelError" class="chat-system-warning" style="display: none;"></div>
                                 <div class="chat-model-info-card" id="chatModelInfoCard" style="display: none;">
                                     <!-- Populated by JS -->
                                 </div>
@@ -290,6 +307,6 @@
         </div>
     </div>
 
-    <script type="module" src="app.js"></script>
+    <script type="module" src="app.js?v=3"></script>
 </body>
 </html>
