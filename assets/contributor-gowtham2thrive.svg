@@ -52,7 +52,7 @@
     <line x1="24" y1="84" x2="346" y2="84" stroke-width="1" class="card-line" />
     
     <text x="24" y="106" class="stat-label">Commits</text>
-    <text x="24" y="126" class="stat-value">16</text>
+    <text x="24" y="126" class="stat-value">17</text>
     
     <text x="140" y="106" class="stat-label">Added</text>
     <text x="140" y="126" class="stat-value stat-added">+22K</text>
