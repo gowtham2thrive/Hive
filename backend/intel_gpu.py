@@ -1,12 +1,8 @@
 """
-intel_gpu.py — Shared Intel GPU detection utilities.
+intel_gpu.py — Shared Intel GPU detection utilities (single + multi-GPU).
 
-Single source of truth for all Intel-specific GPU detection logic.
-Used by both model_manager (runtime hardware profiling) and
-gpu_detect.py (pre-install backend recommendation).
-
-STDLIB ONLY — no llama_cpp or third-party dependencies — so this
-module can be imported before llama-cpp-python is installed.
+STDLIB ONLY — no llama_cpp or third-party dependencies — so this module
+can be imported by gpu_detect.py before dependencies are installed.
 """
 
 import os
@@ -21,18 +17,11 @@ from typing import Optional
 
 
 def find_oneapi_binary(binary_name: str) -> Optional[str]:
-    """Search PATH and known Intel oneAPI install directories for a binary.
-
-    oneAPI doesn't add itself to PATH by default on Windows — it requires
-    running setvars.bat. This function searches known install locations
-    directly so detection works without manual environment setup.
-    """
-    # Check PATH first
+    """Search PATH and known Intel oneAPI install directories for a binary."""
     found = shutil.which(binary_name)
     if found:
         return found
 
-    # Known Intel oneAPI install locations on Windows
     search_dirs = [
         r"C:\Program Files (x86)\Intel\oneAPI\compiler",
         r"C:\Program Files\Intel\oneAPI\compiler",
@@ -40,12 +29,10 @@ def find_oneapi_binary(binary_name: str) -> Optional[str]:
     for base_dir in search_dirs:
         if not os.path.isdir(base_dir):
             continue
-        # Walk version subdirectories (e.g., 2026.1, latest)
         try:
             for version_dir in os.listdir(base_dir):
                 bin_path = os.path.join(base_dir, version_dir, "bin", binary_name)
-                # Try with and without .exe extension on Windows
-                for candidate in [bin_path, bin_path + ".exe"]:
+                for candidate in (bin_path, bin_path + ".exe"):
                     if os.path.isfile(candidate):
                         return candidate
         except OSError:
@@ -64,33 +51,34 @@ def _run_cmd(cmd: list[str], timeout: int = 5) -> Optional[subprocess.CompletedP
         return None
 
 
-def _detect_intel_via_wmi_combined() -> dict:
-    """Detect Intel GPU name and VRAM in a SINGLE PowerShell call.
+def _classify_intel_gpu(name: str, vram_mb: int) -> str:
+    """Classify an Intel GPU as discrete or integrated."""
+    discrete_keywords = (
+        "Arc", "A310", "A350", "A370", "A380", "A530", "A550",
+        "A570", "A580", "A730", "A750", "A770", "B570", "B580",
+    )
+    name_lower = (name or "").lower()
+    if any(kw.lower() in name_lower for kw in discrete_keywords):
+        return "discrete"
+    if vram_mb >= 4096:
+        return "discrete"
+    return "integrated"
 
-    Combines three previously separate subprocess calls into one:
-    1. GPU name from Win32_VideoController
-    2. 64-bit VRAM from registry (HardwareInformation.qwMemorySize)
-    3. Fallback 32-bit VRAM from WMI AdapterRAM
 
-    Returns dict with keys: name, vram_mb
-    """
-    result = {"name": "", "vram_mb": 0}
-
+def _detect_intel_via_wmi_combined() -> list[dict]:
+    """Detect ALL Intel GPUs via WMI + 64-bit registry VRAM in a single PowerShell call."""
     if platform.system() != "Windows":
-        return result
+        return []
 
-    # Single combined PowerShell command that returns:
-    #   GPU_NAME|REGISTRY_VRAM_BYTES|WMI_ADAPTER_RAM_BYTES
     ps_script = (
-        "$gpu = Get-CimInstance Win32_VideoController | "
+        "$gpus = Get-CimInstance Win32_VideoController | "
         "Where-Object { $_.Name -like '*Intel*' -and "
         "($_.Name -like '*Arc*' -or $_.Name -like '*Iris*' -or "
         "$_.Name -like '*Xe*' -or $_.Name -like '*UHD*' -or "
-        "$_.Name -like '*Graphics*') } | Select-Object -First 1; "
-        "if (-not $gpu) { exit 1 }; "
+        "$_.Name -like '*Graphics*') }; "
+        "foreach ($gpu in $gpus) { "
         "$name = $gpu.Name; "
         "$adapterRam = $gpu.AdapterRAM; "
-        # Registry path for 64-bit VRAM (accurate for modern GPUs)
         "$regVram = 0; "
         "Get-ChildItem "
         "'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class"
@@ -100,76 +88,73 @@ def _detect_intel_via_wmi_combined() -> dict:
         "if ($p.DriverDesc -and $p.DriverDesc -eq $name) { "
         "$regVram = $p.'HardwareInformation.qwMemorySize' "
         "} }; "
-        "Write-Output \"$name|$regVram|$adapterRam\""
+        "Write-Output \"$name|$regVram|$adapterRam\" }"
     )
 
-    proc = _run_cmd(
-        ["powershell", "-NoProfile", "-Command", ps_script],
-        timeout=8,
-    )
+    proc = _run_cmd(["powershell", "-NoProfile", "-Command", ps_script], timeout=10)
     if not proc or proc.returncode != 0 or not proc.stdout.strip():
-        return result
+        return []
 
-    line = proc.stdout.strip().splitlines()[0]
-    parts = line.split("|", 2)
-    if len(parts) < 3:
-        return result
+    results = []
+    for line in proc.stdout.strip().splitlines():
+        parts = line.split("|", 2)
+        if len(parts) < 3:
+            continue
 
-    name = parts[0].strip()
-    reg_vram_str = parts[1].strip()
-    adapter_ram_str = parts[2].strip()
+        name = parts[0].strip()
+        reg_vram_str = parts[1].strip()
+        adapter_ram_str = parts[2].strip()
 
-    result["name"] = name
+        vram_mb = 0
+        if reg_vram_str and reg_vram_str != "0":
+            try:
+                vram_bytes = int(reg_vram_str)
+                if vram_bytes > 0:
+                    vram_mb = vram_bytes // (1024 * 1024)
+            except (ValueError, TypeError):
+                pass
 
-    # Prefer 64-bit registry VRAM (accurate for GPUs > 4 GB)
-    if reg_vram_str and reg_vram_str != "0":
-        try:
-            vram_bytes = int(reg_vram_str)
-            if vram_bytes > 0:
-                result["vram_mb"] = vram_bytes // (1024 * 1024)
-        except (ValueError, TypeError):
-            pass
+        if vram_mb == 0 and adapter_ram_str:
+            try:
+                vram_bytes = int(adapter_ram_str)
+                if vram_bytes > 0:
+                    vram_mb = vram_bytes // (1024 * 1024)
+            except (ValueError, TypeError):
+                pass
 
-    # Fallback to WMI AdapterRAM (32-bit, caps at ~4 GB)
-    if result["vram_mb"] == 0 and adapter_ram_str:
-        try:
-            vram_bytes = int(adapter_ram_str)
-            if vram_bytes > 0:
-                result["vram_mb"] = vram_bytes // (1024 * 1024)
-        except (ValueError, TypeError):
-            pass
+        gpu_type = _classify_intel_gpu(name, vram_mb)
+        results.append({
+            "name": name,
+            "vram_mb": vram_mb,
+            "gpu_type": gpu_type,
+        })
 
-    return result
+    # Prefer discrete GPUs first, then higher VRAM
+    results.sort(key=lambda g: (1 if g["gpu_type"] == "discrete" else 0, g["vram_mb"]), reverse=True)
+    return results
 
 
-# ── sycl-ls Detection ──────────────────────────────────────────────
+# ── sycl-ls / xpu-smi Detection ────────────────────────────────────
 
 
 def _detect_intel_via_sycl_ls() -> dict:
-    """Detect Intel GPU via sycl-ls (requires oneAPI installed).
-
-    Returns dict with keys: name, has_oneapi, detected
-    """
+    """Detect Intel GPU via sycl-ls (requires oneAPI installed)."""
     result = {"name": "", "has_oneapi": False, "detected": False}
 
     sycl_ls_path = find_oneapi_binary("sycl-ls")
     if not sycl_ls_path:
-        # Check for icx compiler as secondary oneAPI indicator
         if find_oneapi_binary("icx"):
             result["has_oneapi"] = True
         return result
 
     proc = _run_cmd([sycl_ls_path], timeout=5)
     if proc is None:
-        # sycl-ls binary exists but crashed — still means oneAPI installed
         result["has_oneapi"] = True
         return result
 
     if proc.returncode == 0:
         for line in proc.stdout.splitlines():
             if "Intel" in line and "gpu" in line.lower():
-                # sycl-ls lines look like:
-                # [opencl:gpu][opencl:0] Intel(R) OpenCL Graphics, Intel(R) Arc(TM) ...
                 raw = line.strip()
                 if "," in raw:
                     name = raw.rsplit(",", 1)[-1].strip()
@@ -177,33 +162,21 @@ def _detect_intel_via_sycl_ls() -> dict:
                     name = raw.rsplit("]", 1)[-1].strip()
                 else:
                     name = raw[:120]
-                # Strip OpenCL driver suffix like "OpenCL 3.0 NEO [32.0.101.8801]"
-                name = re.sub(r'\s+OpenCL\s+[\d.]+.*$', '', name).strip()
+                name = re.sub(r"\s+OpenCL\s+[\d.]+.*$", "", name).strip()
                 result["name"] = name or raw[:80]
                 result["has_oneapi"] = True
                 result["detected"] = True
                 break
 
-        # sycl-ls found but no GPU line matched — oneAPI installed, maybe CPU-only
         if not result["detected"]:
             result["has_oneapi"] = True
-            # Check for icx as secondary confirmation
-            if find_oneapi_binary("icx"):
-                result["has_oneapi"] = True
 
     return result
 
 
-# ── xpu-smi Detection ─────────────────────────────────────────────
-
-
 def _detect_intel_via_xpu_smi() -> dict:
-    """Detect Intel GPU via xpu-smi tool.
-
-    Returns dict with keys: name, detected
-    """
+    """Detect Intel GPU via xpu-smi tool."""
     result = {"name": "", "detected": False}
-
     if not shutil.which("xpu-smi"):
         return result
 
@@ -214,80 +187,62 @@ def _detect_intel_via_xpu_smi() -> dict:
                 result["name"] = line.split(":")[-1].strip()[:80]
                 result["detected"] = True
                 break
-
     return result
 
 
-# ── Main Detection Orchestrator ────────────────────────────────────
+# ── Public Orchestrators ───────────────────────────────────────────
+
+
+def detect_all_intel_gpus() -> list[dict]:
+    """Detect ALL Intel GPUs with discrete/integrated classification and oneAPI status."""
+    sycl_info = _detect_intel_via_sycl_ls()
+    has_oneapi = sycl_info["has_oneapi"]
+    wmi_gpus = _detect_intel_via_wmi_combined()
+
+    if not wmi_gpus:
+        if sycl_info["detected"]:
+            return [{
+                "name": sycl_info["name"],
+                "vram_mb": 0,
+                "gpu_type": _classify_intel_gpu(sycl_info["name"], 0),
+                "has_oneapi": has_oneapi,
+                "backend": "sycl" if has_oneapi else "intel_no_oneapi",
+            }]
+        xpu_info = _detect_intel_via_xpu_smi()
+        if xpu_info["detected"]:
+            return [{
+                "name": xpu_info["name"],
+                "vram_mb": 0,
+                "gpu_type": _classify_intel_gpu(xpu_info["name"], 0),
+                "has_oneapi": has_oneapi,
+                "backend": "sycl" if has_oneapi else "intel_no_oneapi",
+            }]
+        return []
+
+    for gpu in wmi_gpus:
+        gpu["has_oneapi"] = has_oneapi
+        gpu["backend"] = "sycl" if has_oneapi else "intel_no_oneapi"
+    return wmi_gpus
 
 
 def detect_intel_gpu() -> dict:
-    """Full Intel GPU detection: name, VRAM, oneAPI status, recommended backend.
+    """Backward-compatible single-GPU summary returning the primary Intel GPU."""
+    gpus = detect_all_intel_gpus()
+    if not gpus:
+        sycl_info = _detect_intel_via_sycl_ls()
+        return {
+            "name": "",
+            "vram_mb": 0,
+            "has_oneapi": sycl_info["has_oneapi"],
+            "backend": "",
+            "detected": False,
+        }
 
-    Detection priority:
-    1. sycl-ls (native oneAPI tool, most reliable when available)
-    2. xpu-smi (Intel GPU management tool)
-    3. Windows WMI (works without any Intel SDK installed)
-
-    VRAM is always enriched via the Windows registry (64-bit accurate)
-    when available, regardless of which detection method found the GPU.
-
-    Returns:
-        dict with keys:
-        - name: str — Clean GPU name (e.g., "Intel(R) Arc(TM) A530M Graphics")
-        - vram_mb: int — VRAM in megabytes (0 if unknown)
-        - has_oneapi: bool — Whether Intel oneAPI toolkit is available
-        - backend: str — Recommended backend: "sycl", "intel_no_oneapi", or ""
-        - detected: bool — Whether any Intel GPU was found
-    """
-    result = {
-        "name": "",
-        "vram_mb": 0,
-        "has_oneapi": False,
-        "backend": "",
-        "detected": False,
+    best = gpus[0]
+    return {
+        "name": best["name"],
+        "vram_mb": best["vram_mb"],
+        "has_oneapi": best["has_oneapi"],
+        "backend": best["backend"],
+        "detected": True,
     }
-
-    # ── Step 1: Try sycl-ls (best method when oneAPI is installed) ──
-    sycl_info = _detect_intel_via_sycl_ls()
-    if sycl_info["has_oneapi"]:
-        result["has_oneapi"] = True
-    if sycl_info["detected"]:
-        result["name"] = sycl_info["name"]
-        result["detected"] = True
-
-    # ── Step 2: Try xpu-smi ──
-    if not result["detected"]:
-        xpu_info = _detect_intel_via_xpu_smi()
-        if xpu_info["detected"]:
-            result["name"] = xpu_info["name"]
-            result["detected"] = True
-            # Check oneAPI availability separately
-            if not result["has_oneapi"] and find_oneapi_binary("icx"):
-                result["has_oneapi"] = True
-
-    # ── Step 3: Try Windows WMI + Registry (works without oneAPI) ──
-    if platform.system() == "Windows":
-        wmi_info = _detect_intel_via_wmi_combined()
-
-        if not result["detected"] and wmi_info["name"]:
-            result["name"] = wmi_info["name"]
-            result["detected"] = True
-
-        # Always enrich VRAM from WMI/registry if we have a GPU
-        # (sycl-ls doesn't report VRAM, so this fills the gap)
-        if result["detected"]:
-            # Prefer WMI name over sycl-ls raw name (cleaner)
-            if wmi_info["name"]:
-                result["name"] = wmi_info["name"]
-            if wmi_info["vram_mb"] > 0:
-                result["vram_mb"] = wmi_info["vram_mb"]
-
-    # ── Step 4: Determine backend ──
-    if result["detected"]:
-        if result["has_oneapi"]:
-            result["backend"] = "sycl"
-        else:
-            result["backend"] = "intel_no_oneapi"
-
-    return result
