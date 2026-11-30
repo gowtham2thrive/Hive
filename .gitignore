@@ -9,5 +9,6 @@ config.json
 *.db-shm
 *.db-wal
 .gpu_backend
+.gpu_benchmarks.json
 .build_tools/
 build_log.txt

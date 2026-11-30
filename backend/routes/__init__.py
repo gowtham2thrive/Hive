@@ -1,0 +1,1 @@
+"""Hive FastAPI route modules."""
