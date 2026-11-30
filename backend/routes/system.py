@@ -4,12 +4,11 @@ routes/system.py — Configuration, OS directory picker, and hardware status rou
 
 import asyncio
 import subprocess
-import sys
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.config import get_models_dir, set_models_dir
+from backend.config import get_models_dir, pick_os_path, set_models_dir
 from backend.downloader import clear_local_completed_files, sync_local_files
 
 router = APIRouter(tags=["system"])
@@ -38,40 +37,10 @@ def update_config(req: ConfigRequest):
     return {"message": "Config updated", "models_dir": current_dir}
 
 
-def _pick_directory_sync() -> str:
-    if sys.platform == "win32":
-        ps_script = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.Form; "
-            "$f.TopMost = $true; $f.ShowInTaskbar = $false; "
-            "$f.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; "
-            "$f.Show(); $f.Hide(); "
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            '$d.Description = "Select Models Directory"; '
-            "$res = $d.ShowDialog($f); "
-            "$f.Dispose(); "
-            'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }'
-        )
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        return proc.stdout.strip()
-
-    script = (
-        "import tkinter as tk; from tkinter import filedialog; "
-        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
-        "d = filedialog.askdirectory(parent=root); print(d)"
-    )
-    return subprocess.check_output([sys.executable, "-c", script], text=True, timeout=120).strip()
-
-
 @router.get("/api/choose_directory")
 async def choose_directory():
     try:
-        result = await asyncio.to_thread(_pick_directory_sync)
+        result = await asyncio.to_thread(pick_os_path, "dir")
         return {"directory": result or ""}
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(status_code=408, detail="Directory chooser timed out") from exc

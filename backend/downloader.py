@@ -107,33 +107,52 @@ def _cleanup_temp(temp_path: str) -> None:
             pass
 
 
+def _consume_control_flags_unlocked(composite_key: str) -> Optional[str]:
+    """Check and consume cancel/pause flags under _lock without touching disk."""
+    if composite_key in cancel_requests:
+        cancel_requests.discard(composite_key)
+        active_downloads[composite_key].update({
+            "status": "canceled",
+            "speed_bps": 0,
+            "eta_sec": None,
+        })
+        return "canceled"
+    if composite_key in pause_requests:
+        pause_requests.discard(composite_key)
+        active_downloads[composite_key].update({
+            "status": "paused",
+            "speed_bps": 0,
+            "eta_sec": None,
+        })
+        return "paused"
+    return None
+
+
 def _check_control_flags(composite_key: str, temp_path: str) -> Optional[str]:
-    """Check cancel/pause flags under lock, updating state if triggered."""
-    cleanup = False
-    outcome = None
+    """Check cancel/pause flags under lock, updating state and cleaning up if triggered."""
     with _lock:
-        if composite_key in cancel_requests:
-            cancel_requests.discard(composite_key)
-            active_downloads[composite_key].update({
-                "status": "canceled",
-                "speed_bps": 0,
-                "eta_sec": None,
-            })
-            cleanup = True
-            outcome = "canceled"
-        elif composite_key in pause_requests:
-            pause_requests.discard(composite_key)
-            active_downloads[composite_key].update({
-                "status": "paused",
-                "speed_bps": 0,
-                "eta_sec": None,
-            })
-            outcome = "paused"
-    if cleanup:
+        outcome = _consume_control_flags_unlocked(composite_key)
+    if outcome == "canceled":
         _cleanup_temp(temp_path)
     if outcome:
         _notify_listeners(force=True)
     return outcome
+
+
+def _init_download_entry_unlocked(
+    composite_key: str, repo_id: str, temp_path: str
+) -> None:
+    cancel_requests.discard(composite_key)
+    pause_requests.discard(composite_key)
+    existing_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+    active_downloads[composite_key] = {
+        "total": 0,
+        "completed": existing_size,
+        "status": "queued",
+        "repo_id": repo_id,
+        "speed_bps": 0,
+        "eta_sec": None,
+    }
 
 
 def reserve_download(repo_id: str, filename: str, models_dir: str) -> bool:
@@ -151,17 +170,7 @@ def reserve_download(repo_id: str, filename: str, models_dir: str) -> bool:
             if st == "completed" and os.path.isfile(file_path):
                 return False
 
-        cancel_requests.discard(composite_key)
-        pause_requests.discard(composite_key)
-        existing_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-        active_downloads[composite_key] = {
-            "total": 0,
-            "completed": existing_size,
-            "status": "queued",
-            "repo_id": repo_id,
-            "speed_bps": 0,
-            "eta_sec": None,
-        }
+        _init_download_entry_unlocked(composite_key, repo_id, temp_path)
     _notify_listeners(force=True)
     return True
 
@@ -178,19 +187,14 @@ def download_model_file(
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
     temp_path = file_path + ".downloading"
 
+    created = False
     with _lock:
-        cancel_requests.discard(composite_key)
-        pause_requests.discard(composite_key)
-        existing_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
-        active_downloads[composite_key] = {
-            "total": 0,
-            "completed": existing_size,
-            "status": "queued",
-            "repo_id": repo_id,
-            "speed_bps": 0,
-            "eta_sec": None,
-        }
-    _notify_listeners(force=True)
+        cur = active_downloads.get(composite_key)
+        if cur is None or not _is_active_status(cur["status"]):
+            _init_download_entry_unlocked(composite_key, repo_id, temp_path)
+            created = True
+    if created:
+        _notify_listeners(force=True)
 
     http = session or _session
 
@@ -277,32 +281,16 @@ def download_model_file(
                     })
                 _notify_listeners(force=True)
 
-                cancelled = False
-                paused = False
+                control_outcome: Optional[str] = None
                 window_start = time.monotonic()
                 window_bytes = 0
 
                 with open(temp_path, mode) as f:
                     for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
                         with _lock:
-                            if composite_key in cancel_requests:
-                                cancelled = True
-                                cancel_requests.discard(composite_key)
-                                active_downloads[composite_key].update({
-                                    "status": "canceled",
-                                    "speed_bps": 0,
-                                    "eta_sec": None,
-                                })
-                                break
-                            if composite_key in pause_requests:
-                                paused = True
-                                pause_requests.discard(composite_key)
-                                active_downloads[composite_key].update({
-                                    "status": "paused",
-                                    "speed_bps": 0,
-                                    "eta_sec": None,
-                                })
-                                break
+                            control_outcome = _consume_control_flags_unlocked(composite_key)
+                        if control_outcome:
+                            break
 
                         if not chunk:
                             continue
@@ -335,12 +323,12 @@ def download_model_file(
                             with _lock:
                                 active_downloads[composite_key]["completed"] = resume_byte_pos
 
-                if cancelled:
+                if control_outcome == "canceled":
                     _cleanup_temp(temp_path)
                     _notify_listeners(force=True)
                     return None
 
-                if paused:
+                if control_outcome == "paused":
                     _notify_listeners(force=True)
                     return None
 

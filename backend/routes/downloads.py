@@ -32,24 +32,9 @@ from backend.downloader import (
 router = APIRouter(tags=["downloads"])
 
 
-class DownloadRequest(BaseModel):
+class RepoFileRequest(BaseModel):
     repo_id: str
     filename: str
-
-
-class CancelRequest(BaseModel):
-    filename: str
-    repo_id: str
-
-
-class PauseRequest(BaseModel):
-    filename: str
-    repo_id: str
-
-
-class FileActionRequest(BaseModel):
-    filename: str
-    repo_id: str
 
 
 def _validate_inputs(repo_id: str, filename: str) -> tuple[str, str]:
@@ -62,7 +47,7 @@ def _validate_inputs(repo_id: str, filename: str) -> tuple[str, str]:
 
 
 @router.post("/api/download")
-def start_download(req: DownloadRequest):
+def start_download(req: RepoFileRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     if repo_id == "local":
         raise HTTPException(status_code=400, detail="Cannot download from local pseudo-repository.")
@@ -83,21 +68,21 @@ def start_download(req: DownloadRequest):
 
 
 @router.post("/api/cancel")
-def handle_cancel_download(req: CancelRequest):
+def handle_cancel_download(req: RepoFileRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     cancel_download(repo_id, filename, get_models_dir())
     return {"message": f"Requested cancellation for {filename}"}
 
 
 @router.post("/api/pause")
-def handle_pause_download(req: PauseRequest):
+def handle_pause_download(req: RepoFileRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     pause_download(repo_id, filename)
     return {"message": f"Requested pause for {filename}"}
 
 
 @router.post("/api/open_folder")
-def handle_open_folder(req: FileActionRequest):
+def handle_open_folder(req: RepoFileRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     models_dir = get_models_dir()
     try:
@@ -125,7 +110,7 @@ def handle_open_folder(req: FileActionRequest):
 
 
 @router.post("/api/delete")
-def handle_delete_file(req: FileActionRequest):
+def handle_delete_file(req: RepoFileRequest):
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     try:
         delete_local_file(repo_id, filename, get_models_dir())
@@ -137,7 +122,7 @@ def handle_delete_file(req: FileActionRequest):
 
 
 @router.post("/api/dismiss")
-def handle_dismiss_download(req: FileActionRequest):
+def handle_dismiss_download(req: RepoFileRequest):
     """Remove a stale canceled/errored entry from the downloads list."""
     repo_id, filename = _validate_inputs(req.repo_id, req.filename)
     dismiss_download(repo_id, filename)

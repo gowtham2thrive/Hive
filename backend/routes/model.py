@@ -4,12 +4,11 @@ routes/model.py — Chat model loading, unloading, status, listing, and file pic
 
 import asyncio
 import subprocess
-import sys
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from backend.config import get_models_dir, scan_local_models
+from backend.config import get_models_dir, pick_os_path, scan_local_models
 
 router = APIRouter(tags=["model"])
 
@@ -72,51 +71,11 @@ async def list_local_models():
     ]
 
 
-def _pick_gguf_sync() -> str:
-    if sys.platform == "win32":
-        ps_script = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.Form; "
-            "$f.TopMost = $true; "
-            "$f.ShowInTaskbar = $false; "
-            "$f.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; "
-            "$f.Show(); $f.Hide(); "
-            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
-            '$d.Title = "Select GGUF Model"; '
-            '$d.Filter = "GGUF Models (*.gguf)|*.gguf|All Files (*.*)|*.*"; '
-            "$d.Multiselect = $false; "
-            "$null = $d.ShowDialog($f); "
-            "$f.Dispose(); "
-            "Write-Output $d.FileName"
-        )
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        return result.stdout.strip()
-
-    script = (
-        "import tkinter as tk; from tkinter import filedialog; "
-        "root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
-        "d = filedialog.askopenfilename(parent=root, title='Select GGUF Model', "
-        "filetypes=[('GGUF Models', '*.gguf'), ('All Files', '*.*')]); print(d)"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    return result.stdout.strip()
-
-
 @router.get("/api/chat/model/pick")
 async def pick_model_file():
     """Open a native OS file picker dialog for .gguf files."""
     try:
-        path = await asyncio.to_thread(_pick_gguf_sync)
+        path = await asyncio.to_thread(pick_os_path, "file")
         if not path:
             return {"selected": False, "path": ""}
         return {"selected": True, "path": path}

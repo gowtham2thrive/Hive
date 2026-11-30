@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -291,3 +293,70 @@ def scan_local_models(models_dir: Optional[str] = None) -> list[dict]:
 
     items.sort(key=lambda m: m["composite_key"].lower())
     return items
+
+
+# ── Shared Native OS File / Folder Picker ──────────────────────────
+
+
+def pick_os_path(mode: str = "file", title: str = "") -> str:
+    """Open a native OS file ('file' for .gguf) or directory ('dir') picker dialog."""
+    if mode not in ("file", "dir"):
+        raise ValueError(f"Unsupported picker mode: {mode}")
+
+    if sys.platform == "win32":
+        if mode == "file":
+            dialog_title = title or "Select GGUF Model"
+            dialog_setup = (
+                "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                f'$d.Title = "{dialog_title}"; '
+                '$d.Filter = "GGUF Models (*.gguf)|*.gguf|All Files (*.*)|*.*"; '
+                "$d.Multiselect = $false; "
+                "$null = $d.ShowDialog($f); "
+                "$out = $d.FileName"
+            )
+        else:
+            dialog_title = title or "Select Models Directory"
+            dialog_setup = (
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                f'$d.Description = "{dialog_title}"; '
+                "$res = $d.ShowDialog($f); "
+                "$out = if ($res -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath } else { '' }"
+            )
+
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; "
+            "$f.TopMost = $true; $f.ShowInTaskbar = $false; "
+            "$f.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; "
+            "$f.Show(); $f.Hide(); "
+            f"{dialog_setup}; "
+            "$f.Dispose(); "
+            "Write-Output $out"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return proc.stdout.strip()
+
+    if mode == "file":
+        tk_call = (
+            "filedialog.askopenfilename(parent=root, title='Select GGUF Model', "
+            "filetypes=[('GGUF Models', '*.gguf'), ('All Files', '*.*')])"
+        )
+    else:
+        tk_call = "filedialog.askdirectory(parent=root)"
+
+    script = (
+        "import tkinter as tk; from tkinter import filedialog; "
+        f"root = tk.Tk(); root.withdraw(); root.attributes('-topmost', True); print({tk_call})"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return proc.stdout.strip()
