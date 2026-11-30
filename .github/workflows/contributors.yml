@@ -38,23 +38,34 @@ jobs:
             exit 1
           fi
           
-          # Parse and loop over contributors (filtering out bot accounts)
-          jq -r '.[] | select((.author.login | endswith("[bot]")) | not) | [.author.login, .author.avatar_url, .total, ([.weeks[].a] | add), ([.weeks[].d] | add)] | @tsv' stats.json | sort -k3 -n -r > parsed.tsv
+          # Parse and loop over contributors (filtering out null/bot accounts, sorted by commits descending)
+          jq -r '[.[] | select(.author != null and ((.author.login | endswith("[bot]")) | not))] | sort_by(-.total) | .[] | [.author.login, .author.avatar_url, .total, ([.weeks[].a] | add // 0), ([.weeks[].d] | add // 0)] | @tsv' stats.json > parsed.tsv
           
           HTML_SNIPPET=""
           
-          # Helper function to format large numbers (e.g., 1.5M, 24K)
+          # Helper function to format large numbers (e.g., 1.5M, 22K) without dropping the unit suffix
           format_num() {
-            echo "$1" | awk '{
-              if ($1 >= 1000000) printf "%.1fM", $1/1000000
-              else if ($1 >= 1000) printf "%.1fK", $1/1000
-              else print $1
-            }' | sed 's/\.0[KM]//'
+            awk -v n="${1:-0}" 'BEGIN {
+              n = n + 0;
+              if (n >= 999950) {
+                s = sprintf("%.1fM", n / 1000000);
+                sub(/\.0M$/, "M", s);
+                print s;
+              } else if (n >= 1000) {
+                s = sprintf("%.1fK", n / 1000);
+                sub(/\.0K$/, "K", s);
+                print s;
+              } else {
+                printf "%d\n", n;
+              }
+            }'
           }
           
           while IFS=$'\t' read -r USERNAME AVATAR_URL RAW_COMMITS RAW_ADDED RAW_DELETED; do
             # Base64 encode the avatar
-            AVATAR_B64="data:image/jpeg;base64,$(curl -s "$AVATAR_URL&s=100" | base64 -w 0)"
+            SEP="&"
+            case "$AVATAR_URL" in *\?*) ;; *) SEP="?" ;; esac
+            AVATAR_B64="data:image/jpeg;base64,$(curl -sfL "${AVATAR_URL}${SEP}s=100" | base64 -w 0)"
             
             # Format large numbers to prevent SVG text overflow
             COMMITS=$(format_num "$RAW_COMMITS")

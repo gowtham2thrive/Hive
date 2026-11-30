@@ -55,9 +55,9 @@
     <text x="24" y="126" class="stat-value">1</text>
     
     <text x="140" y="106" class="stat-label">Added</text>
-    <text x="140" y="126" class="stat-value stat-added">++12</text>
+    <text x="140" y="126" class="stat-value stat-added">+12</text>
     
     <text x="250" y="106" class="stat-label">Deleted</text>
-    <text x="250" y="126" class="stat-value stat-deleted">--4</text>
+    <text x="250" y="126" class="stat-value stat-deleted">-4</text>
   </g>
 </svg>
